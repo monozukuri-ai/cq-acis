@@ -80,6 +80,32 @@ trim mismatch, invalid faces, and open shells. A partially converted body is
 not returned as a successful solid. See [geometry limits](geometry-support.md)
 and the [model API](model-api.md) for raw data and diagnostic handling.
 
+## Source faces of a converted shape (unreleased)
+
+Attributes of a source face, such as a colour or a name that the writing
+application attached, can be carried to the converted face.
+`CadQueryConverter.source_faces(shape)` maps the faces of a shape that the
+converter returned to the ACIS face entities they were built from. Keys are
+the 1-based `TopExp.MapShapes` indices of the faces and values are entity
+indices in `model.entities`. Sewing and the orientation fix of a solid with
+void shells make new face shapes; the map follows both. A face that another
+repair rebuilt has no entry.
+
+```python
+from cq_acis import BodyEntity, CadQueryConverter, RawEntity
+
+converter = CadQueryConverter(model, backend="occt")
+body = next(e for e in model.entities if isinstance(e, BodyEntity))
+shape = converter.convert_body(body)
+for position, entity in converter.source_faces(shape).items():
+    attribute = model.entities[entity].raw.attributes  # first attribute of the face
+    while not attribute.is_null:
+        record = model.entities[attribute.index]
+        raw = record if isinstance(record, RawEntity) else record.raw
+        print(position, raw.type_name, raw.values[3:])
+        attribute = raw.values[0]  # next attribute of the same owner
+```
+
 ## Export and visual inspection
 
 Use CadQuery's exporters on a converted shape:

@@ -77,6 +77,19 @@ loop is dropped or converted into a STEP-invisible internal edge. These checks
 qualify individual faces; other unsupported curves and surfaces can still stop
 complete-part conversion.
 
+## Planar faces within the model resolution (unreleased)
+
+The kernel accepts a set of wires as planar at the tolerance of its own edges,
+which is tighter than the resolution of a saved model. A boundary that the
+source kernel kept on its plane only within `resabs` was therefore rejected
+with "could not build the planar face". Such a face is now built on its stored
+plane. The plane and every source 3D curve are unchanged; the edges take the
+measured deviation as their tolerance. Every wire must be closed and every
+boundary point must lie within the model `resabs` of the stored plane,
+otherwise the same error is raised as before. A face that the usual
+construction builds is not affected. `plane_resolution_faces` records the
+source face and the measured deviation.
+
 ## Explicit NURBS profiles
 
 - **SAT 700:** direct `exactsur` surfaces with `nubs` or `nurbs`, open clamped

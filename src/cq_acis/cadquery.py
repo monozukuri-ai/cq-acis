@@ -38,6 +38,9 @@ from .model import (
 if TYPE_CHECKING:
     import cadquery as cq
 
+# Points checked along each edge of a planar boundary, ends included.
+_PLANE_BOUNDARY_SAMPLES = 8
+
 
 class CadQueryDependencyError(ImportError):
     """Raised when the optional CadQuery conversion dependency is unavailable."""
@@ -292,6 +295,9 @@ class CadQueryConverter:
         self.spline_endpoint_failures: list[dict] = []
         self.associated_pcurves: list[dict] = []
         self.plane_wire_orientations: list[dict] = []
+        self.plane_resolution_faces: list[dict] = []
+        # Source face index and the face that sewing made of it.
+        self._sewn_faces: list[tuple[int, object]] = []
         self.inline_pcurves: list[dict] = []
         self.inline_reparameterizations: list[dict] = []
         self.saved_pcurve_reparameterizations: list[dict] = []
@@ -1565,29 +1571,96 @@ class CadQueryConverter:
                 builder.Add(wire.wrapped)
             if not builder.IsDone():
                 raise CadQueryConversionError('tolerant planar face failed',code='geometry.face_invalid')
-            result = self.cq.Face(builder.Face())
-            if len(wires) > 1:
-                from OCP.ShapeFix import ShapeFix_Face
-                orienter = ShapeFix_Face(result.wrapped)
-                if orienter.FixOrientation():
-                    oriented = self.cq.Face(orienter.Face())
-                    # Plane wires may only reverse: no new/deleted geometry.
-                    if (len(oriented.Wires()) != len(wires)
-                            or len(oriented.Edges()) != len(result.Edges()) or any(
-                                not any(e.wrapped.IsSame(v.wrapped) for v in oriented.Edges())
-                                for e in result.Edges())):
-                        raise CadQueryConversionError('planar wire orientation changed topology',
-                                                      code='geometry.face_invalid')
-                    self.plane_wire_orientations.append(dict(face=face.index, loops=[l.index for l in loops]))
-                    result = oriented
-            return self._reverse_face(result) if face.reversed else result
+            return self._oriented_plane_face(face, loops, self.cq.Face(builder.Face()), wires)
         wires = tuple(self._wire(loop, placement) for loop in loops)
         try:
             return self.cq.Face.makeFromWires(wires[0], list(wires[1:]))
         except Exception as error:
+            # Only for a boundary the kernel's own planarity test turned down.
+            result = self._plane_face_within_resolution(face, loops, wires, placement)
+            if result is not None:
+                return result
             raise CadQueryConversionError(
                 f"face ${face.index}: CadQuery could not build the planar face"
             ) from error
+
+    def _oriented_plane_face(self, face: FaceEntity, loops, result, wires):
+        """Orient the wires of a face built on its stored plane and apply the face sense."""
+        if len(wires) > 1:
+            from OCP.ShapeFix import ShapeFix_Face
+            orienter = ShapeFix_Face(result.wrapped)
+            if orienter.FixOrientation():
+                oriented = self.cq.Face(orienter.Face())
+                # Plane wires may only reverse: no new/deleted geometry.
+                if (len(oriented.Wires()) != len(wires)
+                        or len(oriented.Edges()) != len(result.Edges()) or any(
+                            not any(e.wrapped.IsSame(v.wrapped) for v in oriented.Edges())
+                            for e in result.Edges())):
+                    raise CadQueryConversionError('planar wire orientation changed topology',
+                                                  code='geometry.face_invalid')
+                self.plane_wire_orientations.append(dict(face=face.index, loops=[l.index for l in loops]))
+                result = oriented
+        return self._reverse_face(result) if face.reversed else result
+
+    def _plane_face_within_resolution(self, face: FaceEntity, loops, wires, placement: _Placement):
+        """Build a planar face on its stored plane when the boundary reaches it within resabs.
+
+        The kernel accepts a boundary as planar at the tolerance of its own
+        edges. A boundary that the source kernel kept on the plane within the
+        model resolution can miss that test. The stored plane is the surface
+        of record, so the face is built on it and the edges take the deviation
+        as their tolerance. Returns None for an open wire, a placement that
+        does not keep the plane frame, or a boundary that leaves the plane by
+        more than the model resolution.
+        """
+        from ._supported_curves import support_geometry
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+        from OCP.BRepLib import BRepLib
+        from OCP.TopAbs import TopAbs_EDGE
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopoDS import TopoDS
+
+        if not all(wire.IsClosed() for wire in wires):
+            return None
+        try:
+            geometry = support_geometry(self, self._resolve_geometry(face.surface), placement)
+        except CadQueryConversionError:
+            return None
+
+        def edges(shape):
+            explorer = TopExp_Explorer(shape, TopAbs_EDGE)
+            while explorer.More():
+                yield TopoDS.Edge_s(explorer.Current())
+                explorer.Next()
+
+        plane, deviation = geometry.surface.Pln(), 0.0
+        for wire in wires:
+            for edge in edges(wire.wrapped):
+                curve = BRepAdaptor_Curve(edge)
+                first, last = curve.FirstParameter(), curve.LastParameter()
+                for step in range(_PLANE_BOUNDARY_SAMPLES + 1):
+                    point = curve.Value(first + (last - first) * step / _PLANE_BOUNDARY_SAMPLES)
+                    deviation = max(deviation, plane.Distance(point))
+        if deviation > self.tolerance:
+            return None
+        builder = BRepBuilderAPI_MakeFace(geometry.surface, wires[0].wrapped, True)
+        for wire in wires[1:]:
+            builder.Add(wire.wrapped)
+        if not builder.IsDone():
+            return None
+        shape = builder.Face()
+        # The edges carry the kernel's default tolerance. Their curves on this
+        # plane need the measured one, between the sampled points too.
+        BRepLib.SameParameter_s(shape, self.tolerance, True)
+        if any(BRep_Tool.Tolerance_s(edge) > self.tolerance for edge in edges(shape)):
+            return None
+        result = self._oriented_plane_face(face, loops, self.cq.Face(shape), wires)
+        if not result.isValid():
+            return None
+        self.plane_resolution_faces.append({"face": face.index, "deviation": deviation})
+        return result
 
     def _cone_geometry(
         self, face: FaceEntity, surface: ConeSurfaceEntity, placement: _Placement
@@ -2646,9 +2719,7 @@ class CadQueryConverter:
                     f"not ${shell.index}"
                 )
         try:
-            result = self.cq.Shell.makeShell(
-                self._face(face, placement) for face in faces
-            )
+            result = self._sew([(face.index, self._face(face, placement)) for face in faces])
         except CadQueryConversionError:
             raise
         except Exception as error:
@@ -2685,6 +2756,71 @@ class CadQueryConverter:
                 )
             self._check_shell_closure(component, shell.index, component_index)
         return components
+
+    def _sew(self, built):
+        """Sew converted faces as ``Shell.makeShell`` does, keeping their source faces.
+
+        Sewing replaces the edges that two faces share, which makes new face
+        shapes. The face that each source face became is kept so that
+        ``source_faces`` can name the source face of a face of the result.
+        """
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
+        sewing = BRepBuilderAPI_Sewing()
+        for _, face in built:
+            sewing.Add(face.wrapped)
+        sewing.Perform()
+        result = self.cq.Shell(sewing.SewedShape())
+        for index, face in built:
+            sewn = sewing.Modified(face.wrapped) if sewing.IsModified(face.wrapped) else face.wrapped
+            self._sewn_faces.append((index, sewn))
+        return result
+
+    def _add_cavities(self, solid, cavity_shells):
+        """Add void shells as ``Solid.addCavity`` does, keeping the source faces.
+
+        The orientation fix can rebuild a face. Its history names the face
+        that a sewn face became; the result holds either that face or the
+        sewn one, so both are kept for ``source_faces``.
+        """
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
+        from OCP.ShapeFix import ShapeFix_Solid
+        builder = BRepBuilderAPI_MakeSolid(solid.wrapped)
+        for shell in cavity_shells:
+            builder.Add(shell.wrapped)
+        fixer = ShapeFix_Solid(builder.Solid())
+        fixer.Perform()
+        history = fixer.Context()
+        rebuilt = []
+        for index, face in self._sewn_faces:
+            replaced = history.Apply(face)
+            if not replaced.IsNull() and not replaced.IsSame(face):
+                rebuilt.append((index, replaced))
+        self._sewn_faces.extend(rebuilt)
+        return self.cq.Solid(fixer.Solid())
+
+    def source_faces(self, shape) -> dict[int, int]:
+        """Source face entity of the faces of a converted shape.
+
+        Keys are the 1-based ``TopExp.MapShapes`` indices of the faces of
+        ``shape`` and values the entity indices of the ACIS faces they were
+        built from. A face that a later repair rebuilt is left out.
+        """
+        from OCP.TopAbs import TopAbs_FACE
+        from OCP.TopExp import TopExp
+        from OCP.TopTools import TopTools_IndexedMapOfShape
+        known = TopTools_IndexedMapOfShape()
+        sources: list[int] = []
+        for index, face in self._sewn_faces:
+            if known.Add(face) > len(sources):
+                sources.append(index)
+        faces = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(getattr(shape, "wrapped", shape), TopAbs_FACE, faces)
+        found = {}
+        for position in range(1, faces.Extent() + 1):
+            at = known.FindIndex(faces.FindKey(position))
+            if at:
+                found[position] = sources[at - 1]
+        return found
 
     def _check_shell_closure(self, component, shell_index, component_index):
         """Qualify edge incidence and orientation before setting OCCT's cache flag."""
@@ -2733,7 +2869,7 @@ class CadQueryConverter:
             if len(outer_shells) == 1:
                 result = self.cq.Solid.makeSolid(outer_shells[0])
                 if cavity_shells:
-                    result = result.addCavity(*cavity_shells)
+                    result = self._add_cavities(result, cavity_shells)
             else:
                 solids = tuple(
                     self.cq.Solid.makeSolid(component)
