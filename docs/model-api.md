@@ -81,3 +81,5 @@ complete geometry support; see [geometry support](geometry-support.md) and
 Since 0.3.4: `NativeModel.spline_surface_pcurve(pcurve_ref, surface_ref)` returns the bounded `SplineSurfacePcurve` view described in [tolerant trims](tolerant-trims.md).
 
 Unreleased: `TolerantCoedge.inline_curve` and `NativeModel.supported_curve()` retain full associated curves and their source support/UV provenance. See [tolerant trims](tolerant-trims.md).
+
+Unreleased: `NativeModel.tolerant_boundary(reference)` returns the same view types from the record layout of ASM 22400 to 23200, without qualifying saved scalars or inline curves. `TolerantCoedge.inline_unqualified` and `TolerantCoedge.extension` are set by it. See [tolerant trims](tolerant-trims.md#tolerant-topology-outside-the-qualified-view-unreleased).

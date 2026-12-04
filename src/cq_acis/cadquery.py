@@ -190,6 +190,9 @@ class _SphereGeometry(_CylinderGeometry):
 @dataclass(frozen=True, slots=True)
 class _TorusGeometry(_CylinderGeometry):
     minor_radius: float
+    # Largest latitude of the outer branch of a spindle torus, whose chart is
+    # bounded by it on both sides; ``None`` for a ring torus.
+    latitude_limit: float | None = None
 
     def uv(self, point: Vec3) -> tuple[float, float]:
         relative = point - self.center
@@ -227,6 +230,8 @@ BACKENDS = ("auto", "cadquery", "occt")
 # Boundaries of a face on a stored fit are accepted within this multiple of
 # the fit tolerance saved with it (plus the model tolerance).
 _STORED_FIT_MARGIN = 2.0
+# OCCT's BRepBuilderAPI_Sewing sews at this tolerance (mm) unless told otherwise.
+_DEFAULT_SEWING_TOLERANCE = 1.0e-6
 # UV samples per boundary edge when the wires of a face on a periodic support
 # are compared; the comparison only orders the wires and counts whole periods.
 _PATCH_SAMPLES = 16
@@ -290,6 +295,9 @@ class CadQueryConverter:
         self.tolerant_boundaries: list[dict] = []
         self.bounded_surface_faces: list[dict] = []
         self.saved_pcurves: list[dict] = []
+        self.unresolved_saved_pcurves: list[dict] = []
+        self.spindle_torus_faces: list[dict] = []
+        self._spindle_charts = {}
         self.source_edge_tolerances: list[dict] = []
         self.supported_curve_checks: list[dict] = []
         self.spline_endpoint_failures: list[dict] = []
@@ -298,11 +306,17 @@ class CadQueryConverter:
         self.plane_resolution_faces: list[dict] = []
         # Source face index and the face that sewing made of it.
         self._sewn_faces: list[tuple[int, object]] = []
+        self.resewn_shells: list[dict] = []
         self.inline_pcurves: list[dict] = []
         self.inline_reparameterizations: list[dict] = []
         self.saved_pcurve_reparameterizations: list[dict] = []
         self.tolerant_vertex_envelopes: list[dict] = []
         self._vertex_envelopes = {}
+        self.tolerant_vertex_bounds: list[dict] = []
+        self._saved_vertex_bounds = {}
+        self._incidence = None
+        # Views read by the layout-only reader of ASM 22400 to 23200.
+        self._boundary_views: set[int] = set()
         self.tolerant_line_trims: list[dict] = []
         self.tolerant_pcurve_joins: list[dict] = []
         self._supported_curves = {}
@@ -427,13 +441,77 @@ class CadQueryConverter:
         from .model import AcisModelError
         index = reference.index if isinstance(reference, EntityRef) else reference
         if index not in self._topology_views:
+            native = self._native_extensions()
+            strict_error = None
             try:
-                self._topology_views[index] = self._native_extensions().tolerant_topology(index)
+                view = native.tolerant_topology(index)
             except AcisModelError as error:
-                raise CadQueryConversionError(
-                    f"{context}: {error}", code="geometry.tolerant_topology_unsupported"
-                ) from error
+                view, strict_error = None, error
+            if view is None:
+                # The record layout of ASM 22400 to 23200. It carries no
+                # qualified inline view; saved scalars are checked where used.
+                try:
+                    view = native.tolerant_boundary(index)
+                except AcisModelError as error:
+                    raise CadQueryConversionError(
+                        f"{context}: {strict_error or error}", code="geometry.tolerant_topology_unsupported"
+                    ) from error
+                if view is None and strict_error is not None:
+                    raise CadQueryConversionError(
+                        f"{context}: {strict_error}", code="geometry.tolerant_topology_unsupported"
+                    ) from strict_error
+                if view is not None:
+                    self._boundary_views.add(index)
+            self._topology_views[index] = view
         return self._topology_views[index]
+
+    def _incident_edges(self) -> dict[int, tuple[int, ...]]:
+        """Edges by the vertices they end at, tolerant edges included."""
+        if self._incidence is None:
+            from .extensions import TolerantEdge
+            incidence: dict[int, list[int]] = {}
+            for entity in self.model.entities:
+                edge = entity
+                if isinstance(entity, RawEntity) and entity.type_name == "tedge-edge":
+                    try:
+                        view = self._tolerant_view(entity.index, context="edge incidence")
+                    except CadQueryConversionError:
+                        continue
+                    edge = view.edge if isinstance(view, TolerantEdge) else None
+                if not isinstance(edge, EdgeEntity):
+                    continue
+                for vertex in {edge.start_vertex.index, edge.end_vertex.index}:
+                    incidence.setdefault(vertex, []).append(entity.index)
+            self._incidence = {vertex: tuple(edges) for vertex, edges in incidence.items()}
+        return self._incidence
+
+    def _vertex_bound(self, reference: EntityRef, placement: _Placement) -> float:
+        """The checked bound of a tolerant source vertex in mm, else the model resolution."""
+        from ._tolerant_vertices import saved_vertex_bound
+        record = saved_vertex_bound(self, reference, placement)
+        return self.tolerance if record is None else record["tolerance_mm"]
+
+    def _place_tolerant_vertices(self, shape, edge, placement) -> None:
+        """Put the ends of an edge on their tolerant source points, within the checked bounds."""
+        from OCP.BRep import BRep_Builder
+        from OCP.gp import gp_Pnt
+        references = (edge.start_vertex, edge.end_vertex)
+        targets = [(placement.point_vector(self._vertex_location(v, context="tolerant source vertex")),
+                    self._vertex_bound(v, placement)) for v in references]
+        vertices = shape.Vertices()
+        closed = edge.start_vertex.index == edge.end_vertex.index
+        if len(vertices) != (1 if closed else 2) or (
+                not closed and (targets[0][0] - targets[1][0]).magnitude <= 2 * max(t[1] for t in targets)):
+            raise CadQueryConversionError("ambiguous tolerant endpoint pairing", code="geometry.tolerant_endpoint_mismatch")
+        builder = BRep_Builder()
+        for vertex in vertices:
+            point = Vec3(*vertex.Center().toTuple())
+            target, bound = min(targets, key=lambda item: (item[0] - point).magnitude)
+            if (target - point).magnitude > bound:
+                raise CadQueryConversionError("tolerant endpoint exceeds its checked bound",
+                                              code="geometry.tolerant_endpoint_mismatch")
+            if bound > self.tolerance:
+                builder.UpdateVertex(vertex.wrapped, gp_Pnt(target.x, target.y, target.z), bound)
 
     def _linked_entities(
         self,
@@ -723,7 +801,8 @@ class CadQueryConverter:
             endpoint_bound = self._validate_inline_use(coedge, result, placement) if inline else None
             if tolerant:
                 try:
-                    self._check_tolerant_boundary(edge, coedge, curve, placement)
+                    if self._check_tolerant_boundary(edge, coedge, curve, placement) > self.tolerance:
+                        self._place_tolerant_vertices(result, edge, placement)
                 except CadQueryConversionError as error:
                     if error.code != 'geometry.tolerant_endpoint_mismatch':
                         raise
@@ -786,9 +865,11 @@ class CadQueryConverter:
         vertices = (edge.start_vertex, edge.end_vertex)
         expected = [placement.point_vector(self._vertex_location(v, context="tolerant boundary"))
                     for v in vertices]
+        # A tolerant vertex on tolerant edges carries its own checked bound.
+        limits = [max(tolerance, self._vertex_bound(v, placement)) for v in vertices]
         deviations = []
 
-        def check(parameter, point):
+        def check(parameter, point, tolerance):
             try:
                 if curve.parameter_range is not None:
                     domain = curve.parameter_range
@@ -808,8 +889,8 @@ class CadQueryConverter:
                     code="geometry.tolerant_endpoint_mismatch")
             deviations.append(deviation)
 
-        for parameter, point in zip(parameters, expected):
-            check(sign * parameter, point)
+        for parameter, point, limit in zip(parameters, expected, limits):
+            check(sign * parameter, point, limit)
         view = self._topology_views.get(coedge.index)
         if isinstance(view, TolerantCoedge):
             if view.parameter_interval[0] >= view.parameter_interval[1]:
@@ -824,14 +905,18 @@ class CadQueryConverter:
                                               code="geometry.tolerant_parameter_mismatch")
             if coedge.reversed:
                 expected.reverse()
+                limits.reverse()
                 sign *= -1
-            for parameter, point in zip(view.parameter_interval, expected):
-                check(sign * parameter, point)
+            for parameter, point, limit in zip(view.parameter_interval, expected, limits):
+                check(sign * parameter, point, limit)
         self.tolerant_boundaries.append({
             "edge": edge.index, "coedge": coedge.index, "curve": curve.index,
-            "max_endpoint_deviation_mm": max(deviations), "tolerance_mm": tolerance,
-            "method": "saved 3D curve and oriented endpoints" if endpoint_bound is None else "validated inline support and source TEDGE endpoint bound",
+            "max_endpoint_deviation_mm": max(deviations), "tolerance_mm": max(limits),
+            "method": ("validated inline support and source TEDGE endpoint bound" if endpoint_bound is not None
+                       else "saved 3D curve and oriented endpoints" if max(limits) <= self.tolerance
+                       else "saved 3D curve, oriented endpoints and checked tolerant vertex bounds"),
         })
+        return max(deviations)
 
     def _bspline_edge(self, edge, coedge, curve, placement):
         from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
@@ -877,10 +962,7 @@ class CadQueryConverter:
             from .model import AcisModelError
             tolerant = None
             if isinstance(self.model.resolve(vertex), RawEntity):
-                try:
-                    tolerant = self._native_extensions().tolerant_topology(vertex)
-                except AcisModelError as error:
-                    raise CadQueryConversionError(str(error), code="geometry.tolerant_topology_unsupported") from error
+                tolerant = self._tolerant_view(vertex, context="B-spline endpoint")
             if isinstance(tolerant, TolerantVertex):
                 source_point = self._require(tolerant.vertex.point, PointEntity, context="tolerant vertex point")
                 location = source_point.location
@@ -890,14 +972,18 @@ class CadQueryConverter:
             deviation = (point - expected).magnitude
             endpoint_limit = self.tolerance
             if approximation:
-                # A stored fit meets its source vertices within its fit tolerance.
-                endpoint_limit = self.tolerance + approximation
-                source_vertices[vertex.index] = expected
+                # A stored fit meets its source vertices within its fit tolerance,
+                # on top of the checked bound of a tolerant vertex.
+                endpoint_limit = self._vertex_bound(vertex, placement) + approximation
+                source_vertices[vertex.index] = (expected, endpoint_limit)
             elif isinstance(tolerant, TolerantVertex) and deviation > self.tolerance:
                 from ._tolerant_vertices import endpoint_envelope
                 envelope = endpoint_envelope(self, vertex, placement)
                 if envelope is not None:
                     endpoint_limit = envelope['tolerance_mm']
+                    endpoint_bounds[vertex.index] = endpoint_limit
+                elif self._vertex_bound(vertex, placement) > self.tolerance:
+                    endpoint_limit = self._vertex_bound(vertex, placement)
                     endpoint_bounds[vertex.index] = endpoint_limit
             if not math.isfinite(deviation) or deviation > endpoint_limit:
                 self.spline_endpoint_failures.append(dict(edge=edge.index, coedge=coedge.index,
@@ -935,10 +1021,9 @@ class CadQueryConverter:
                 from OCP.BRep import BRep_Builder
                 from OCP.TopoDS import TopoDS_Vertex
                 def source_vertex(reference):
-                    point = source_vertices[reference.index]
+                    point, limit = source_vertices[reference.index]
                     vertex = TopoDS_Vertex()
-                    BRep_Builder().MakeVertex(vertex, gp_Pnt(point.x, point.y, point.z),
-                                              self.tolerance + approximation)
+                    BRep_Builder().MakeVertex(vertex, gp_Pnt(point.x, point.y, point.z), limit)
                     return vertex
                 first_vertex = source_vertex(edge.start_vertex)
                 last_vertex = (first_vertex if edge.start_vertex.index == edge.end_vertex.index
@@ -1075,6 +1160,13 @@ class CadQueryConverter:
         try:
             view = self._native_extensions().spline_surface_pcurve(coedge.pcurve, geometry.source_surface)
         except AcisModelError as error:
+            if str(error).startswith("unresolved "):
+                # The subtype index cannot name the support of this saved UV,
+                # so it is not used. The trim is projected and checked at the
+                # model resolution, as for a pcurve profile without a view.
+                self.unresolved_saved_pcurves.append({
+                    "pcurve": coedge.pcurve.index, "coedge": coedge.index, "reason": str(error)})
+                return None, None
             raise CadQueryConversionError(str(error), code="geometry.saved_pcurve_unsupported") from error
         if view is None:
             return None, None
@@ -1112,7 +1204,10 @@ class CadQueryConverter:
         Geometry, chart bounds and the converter's model resolution stay fixed.
         """
         from .extensions import TolerantCoedge, TolerantEdge
-        if coedge is None or saved is None or placement is None:
+        if coedge is None or placement is None:
+            return self.tolerance, None
+        if saved is None and coedge.index not in self._boundary_views:
+            # The qualified ASM 22700 profile needs a checked saved or inline UV.
             return self.tolerance, None
         use = self._tolerant_view(coedge.index, context="saved pcurve tolerance")
         edge = self._tolerant_view(coedge.edge, context="saved pcurve tolerance")
@@ -1127,11 +1222,16 @@ class CadQueryConverter:
         if not math.isfinite(limit) or allowance < 0:
             raise CadQueryConversionError("invalid saved edge tolerance",
                                           code="geometry.tolerant_tolerance_invalid")
+        profile = "ASM 22700 / embedded 22601; null-inline tcoedge and same-support saved UV"
+        if coedge.index in self._boundary_views:
+            profile = (f"ASM {self.model.metadata.save_version} / embedded {edge.embedded_version}; tolerant coedge and "
+                       + ("same-support saved UV" if saved is not None else "trim projected on its support"))
         return limit, {"edge": edge.edge.index, "coedge": coedge.index,
-                       "pcurve": saved.raw.index, "saved_scalar_source_units": edge.saved_scalar,
+                       "pcurve": saved.raw.index if saved is not None else None,
+                       "saved_scalar_source_units": edge.saved_scalar,
                        "scale_to_mm": scale, "saved_deviation_mm": allowance,
                        "model_resolution_mm": self.tolerance, "limit_mm": limit,
-                       "profile": "ASM 22700 / embedded 22601; null-inline tcoedge and same-support saved UV",
+                       "profile": profile,
                        "method": "observed TEDGE bound plus original model resolution; geometry unchanged"}
 
     def _check_tolerant_join(self, previous, current, previous_coedge, current_coedge, geometry, placement, limit, loop_index,
@@ -1153,13 +1253,18 @@ class CadQueryConverter:
         envelope = endpoint_envelope(self, end, placement) if tolerant else None
         if envelope is not None:
             limit = max(limit, envelope['tolerance_mm'])
+        ball = self._vertex_bound(end, placement) if tolerant else 0.
+        limit = max(limit, ball)
         if limit <= self.tolerance:
             raise CadQueryConversionError('UV gap lacks a checked source bound', code='geometry.pcurve_connection')
         expected=placement.point_vector(self._vertex_location(end,context='UV join'))
         points=[geometry.surface.Value(*uv) for uv in (previous,current)]
         deviations=[(Vec3(p.X(),p.Y(),p.Z())-expected).magnitude for p in points]
         gap=points[0].Distance(points[1])
-        if not all(math.isfinite(d) and d<=limit for d in (*deviations,gap)):
+        # Both ends are held to the saved point. Inside the checked ball of a
+        # tolerant vertex they can be as far apart as its diameter.
+        gap_limit = 2 * limit if ball >= limit else limit
+        if not all(math.isfinite(d) and d<=limit for d in deviations) or not (math.isfinite(gap) and gap<=gap_limit):
             raise CadQueryConversionError('UV gap exceeds the checked source edge bound',code='geometry.pcurve_connection')
         self.tolerant_pcurve_joins.append(dict(vertex=end.index,previous_coedge=previous_coedge.index,
             coedge=current_coedge.index,gap_mm=gap,deviations_to_source_mm=deviations,tolerance_mm=limit))
@@ -1187,6 +1292,7 @@ class CadQueryConverter:
         singular = []
         location = TopLoc_Location()
         parameter_tolerance = self.tolerance / max(geometry.radius, 1.0)
+        latitude_limit = getattr(geometry, "latitude_limit", None)
         for i, edge in enumerate(edges):
             adaptor = BRepAdaptor_Curve(edge.wrapped)
             first, last = adaptor.FirstParameter(), adaptor.LastParameter()
@@ -1269,6 +1375,10 @@ class CadQueryConverter:
                     for d, period in enumerate(periods):
                         if period is not None:
                             shift[d] = round((previous_end[d] - uv_start[d]) / period) * period
+                if latitude_limit is not None:
+                    # The outer branch of a spindle torus has one chart, with
+                    # latitudes around zero.
+                    shift[1] = -round((uv_start[1] + uv_end[1]) / (4 * math.pi)) * 2 * math.pi
                 pcurve.Translate(gp_Vec2d(*shift))
                 if getattr(geometry, "uv_bounds", None) is not None:
                     self._check_uv_trim(pcurve, first, last, geometry.uv_bounds, loop_index)
@@ -1300,6 +1410,8 @@ class CadQueryConverter:
                                 for d, period in enumerate(periods):
                                     if period is not None:
                                         shift[d] = round((previous_end[d] - uv_start[d]) / period) * period
+                            if latitude_limit is not None:
+                                shift[1] = -round((uv_start[1] + uv_end[1]) / (4 * math.pi)) * 2 * math.pi
                             pcurve.Translate(gp_Vec2d(*shift))
                             check.Perform(Adaptor3d_CurveOnSurface(
                                 Geom2dAdaptor_Curve(pcurve, first, last), GeomAdaptor_Surface(surface)))
@@ -1336,12 +1448,17 @@ class CadQueryConverter:
                         code="geometry.pcurve_mismatch")
                 if previous_end is not None and any(abs(previous_end[d]-uv_start[d]-shift[d])>parameter_tolerance*10 for d in range(2)):
                     join = [uv_start[d]+shift[d] for d in range(2)]
-                    self._check_tolerant_join(previous_end,join,
-                        coedges[i-1] if coedges else None,coedge,geometry,placement,max(previous_limit,limit),loop_index,
-                        approximated=bool(allowance or previous_allowance))
-                    if (allowance or previous_allowance) and self._singular_segment(
-                            surface, previous_end, join, max(previous_limit, limit)):
-                        singular.append((i, previous_end, join, surface.Value(*join), max(previous_limit, limit)))
+                    if self._singular_join(surface, previous_end, join, coedges[i-1] if coedges else None, coedge):
+                        singular.append((i, previous_end, join, surface.Value(*join), max(previous_limit, limit),
+                                         "singular_point_of_source_support"))
+                    else:
+                        self._check_tolerant_join(previous_end,join,
+                            coedges[i-1] if coedges else None,coedge,geometry,placement,max(previous_limit,limit),loop_index,
+                            approximated=bool(allowance or previous_allowance))
+                        if (allowance or previous_allowance) and self._singular_segment(
+                                surface, previous_end, join, max(previous_limit, limit)):
+                            singular.append((i, previous_end, join, surface.Value(*join), max(previous_limit, limit),
+                                             "singular_point_of_stored_fit"))
                 self.pcurve_max_deviation = max(self.pcurve_max_deviation, check.MaxDistance())
                 self.pcurve_count += 1
                 self.pcurve_checks.append({"loop": loop_index,
@@ -1404,15 +1521,36 @@ class CadQueryConverter:
                 for axis, axis_period in enumerate(periods):
                     if axis_period is not None:
                         closing[axis] += round((previous_end[axis] - loop_start[axis]) / axis_period) * axis_period
+                if self._singular_join(surface, previous_end, closing, coedges[-1] if coedges else None,
+                                       coedges[0] if coedges else None):
+                    singular.append((len(edges), previous_end, closing, surface.Value(*closing),
+                                     max(previous_limit, first_limit), "singular_point_of_source_support"))
+                    break
                 self._check_tolerant_join(previous_end,closing,coedges[-1] if coedges else None,
                     coedges[0] if coedges else None,geometry,placement,max(previous_limit,first_limit),loop_index,
                     approximated=bool(previous_allowance or first_allowance))
                 if (previous_allowance or first_allowance) and self._singular_segment(
                         surface, previous_end, closing, max(previous_limit, first_limit)):
                     singular.append((len(edges), previous_end, closing, surface.Value(*closing),
-                                     max(previous_limit, first_limit)))
+                                     max(previous_limit, first_limit), "singular_point_of_stored_fit"))
                 break
         return singular
+
+    def _singular_join(self, surface, start, end, previous_coedge, current_coedge) -> bool:
+        """Whether a UV gap lies on a singular point of the support itself.
+
+        A sphere pole has one 3D point for a whole iso-segment of its chart.
+        Two trims that end at the same source vertex there keep distinct UV
+        ends. That gap is exact at the model resolution and is not a tolerant
+        join; a degenerated edge closes it.
+        """
+        if previous_coedge is None or current_coedge is None:
+            return False
+        before = self._require(previous_coedge.edge, EdgeEntity, context='UV join')
+        after = self._require(current_coedge.edge, EdgeEntity, context='UV join')
+        end_vertex = before.start_vertex if previous_coedge.reversed else before.end_vertex
+        start_vertex = after.end_vertex if current_coedge.reversed else after.start_vertex
+        return end_vertex == start_vertex and self._singular_segment(surface, start, end, self.tolerance)
 
     def _degenerated_edge(self, surface, start, end, point, limit):
         """An edge without a 3D curve along a UV segment that the surface maps to one point."""
@@ -1541,10 +1679,10 @@ class CadQueryConverter:
                 # A fitted support that runs out to a point leaves a UV gap at
                 # the shared source vertex; OCCT closes it with a degenerated edge.
                 edges = list(edges)
-                for position, start, end, point, limit in sorted(singular, key=lambda item: -item[0]):
+                for position, start, end, point, limit, method in sorted(singular, key=lambda item: -item[0]):
                     edges.insert(position, self._degenerated_edge(surface_geometry.surface, start, end, point, limit))
                     self.degenerate_edges.append({"loop": loop.index, "position": position,
-                        "uv": (tuple(start), tuple(end)), "method": "singular_point_of_stored_fit"})
+                        "uv": (tuple(start), tuple(end)), "method": method})
                 edges = tuple(edges)
         try:
             wire = self.cq.Wire.assembleEdges(edges)
@@ -1561,7 +1699,10 @@ class CadQueryConverter:
     def _plane_face(
         self, face: FaceEntity, loops: tuple[LoopEntity, ...], placement: _Placement
     ):
-        if any(self._inline_curve(coedge) for loop in loops for coedge in self._coedges(loop)):
+        coedges = [coedge for loop in loops for coedge in self._coedges(loop)]
+        # A boundary read by the layout-only reader lies on the saved plane
+        # within its checked source bounds, like one with an inline curve.
+        if any(self._inline_curve(coedge) or coedge.index in self._boundary_views for coedge in coedges):
             from ._supported_curves import support_geometry
             from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
             geometry = support_geometry(self, self._resolve_geometry(face.surface), placement)
@@ -2327,7 +2468,7 @@ class CadQueryConverter:
         return tuple(ordered[item.index] for item in loops)
 
     def _closed_analytic_geometry(self, face, surface, placement):
-        from OCP.Geom import Geom_SphericalSurface, Geom_ToroidalSurface
+        from OCP.Geom import Geom_RectangularTrimmedSurface, Geom_SphericalSurface, Geom_ToroidalSurface
         from OCP.gp import gp_Ax3, gp_Dir, gp_Pnt
         if not placement.preserves_circles:
             raise CadQueryConversionError("sphere/torus requires a similarity placement")
@@ -2345,9 +2486,50 @@ class CadQueryConverter:
                 raise CadQueryConversionError("invalid sphere radius")
             return _SphereGeometry(Geom_SphericalSurface(frame, radius), center, axis, x, y, radius, self.tolerance)
         major, minor = surface.major_radius * scale, abs(surface.minor_radius) * scale
-        if not math.isfinite(major + minor) or not major > minor > self.tolerance:
-            raise CadQueryConversionError("only regular ring tori are qualified", code="geometry.singular_torus_unsupported")
-        return _TorusGeometry(Geom_ToroidalSurface(frame, major, minor), center, axis, x, y, major, self.tolerance, minor)
+        ring = math.isfinite(major + minor) and major > minor > self.tolerance
+        # A positive major radius no larger than the tube radius is the outer
+        # branch of a spindle torus ("apple"; "horn" when the radii are equal).
+        # It is built for a face trimmed by 3D curves only; the chart of a saved
+        # UV curve on such a surface is not qualified, nor is a negative major
+        # radius (the inner branch, "lemon").
+        spindle = (face is not None and math.isfinite(major + minor)
+                   and minor >= major > self.tolerance and minor > self.tolerance)
+        if not (ring or spindle):
+            raise CadQueryConversionError("only ring tori and the outer branch of spindle tori are qualified",
+                                          code="geometry.singular_torus_unsupported")
+        torus = Geom_ToroidalSurface(frame, major, minor)
+        if ring:
+            return _TorusGeometry(torus, center, axis, x, y, major, self.tolerance, minor)
+        # The outer branch is a chart of its own: periodic around the axis and
+        # bounded by the two latitudes where the tube meets the axis. Past
+        # them the same parameters describe the inner branch.
+        limit = math.acos(max(-1., -major / minor))
+        chart = Geom_RectangularTrimmedSurface(torus, -limit, limit, False, True)
+        return _TorusGeometry(chart, center, axis, x, y, major, self.tolerance, minor, limit)
+
+    def _check_spindle_face(self, face, geometry, result):
+        """Hold a finished spindle-torus face to the outer branch.
+
+        Its trims have to stay between the two latitudes where the tube meets
+        the axis, and it cannot be larger than the complete band between its
+        own extreme latitudes. A repair that closes the boundary the other way
+        round the tube fails one of the two.
+        """
+        from OCP.BRepTools import BRepTools
+        major, minor, limit = geometry.radius, geometry.minor_radius, geometry.latitude_limit
+        margin = 10 * self.tolerance / minor
+        _, _, low, high = BRepTools.UVBounds_s(result.wrapped)
+        if not (math.isfinite(low + high) and -limit - margin <= low <= high <= limit + margin):
+            raise CadQueryConversionError(f"face ${face.index}: face leaves the outer branch of its spindle torus",
+                                          code="geometry.singular_torus_unsupported")
+        band = 2 * math.pi * minor * (major * (high - low) + minor * (math.sin(high) - math.sin(low)))
+        area = result.Area()
+        if not (math.isfinite(area) and 0 < area <= band * (1 + 1e-9) + self.tolerance * minor):
+            raise CadQueryConversionError(f"face ${face.index}: face exceeds its band of the spindle torus",
+                                          code="geometry.singular_torus_unsupported")
+        self.spindle_torus_faces.append({"face": face.index, "major_radius_mm": major, "minor_radius_mm": minor,
+                                         "latitude_limit": limit, "latitudes": [low, high], "area_mm2": area})
+        return result
 
     def _periodic_band(self, face, surface, loops, placement, geometry):
         """Recognize two complete analytic isocircles and preserve their senses."""
@@ -2412,6 +2594,9 @@ class CadQueryConverter:
             geometry = support_geometry(self, surface, placement)
         else:
             geometry = self._closed_analytic_geometry(face, surface, placement)
+        if isinstance(geometry, _TorusGeometry) and geometry.latitude_limit is not None:
+            # Checked by _face once the face is finished.
+            self._spindle_charts[face.index] = geometry
         band = None if has_inline else self._periodic_band(face, surface, loops, placement, geometry)
         if band is not None:
             return band
@@ -2643,6 +2828,9 @@ class CadQueryConverter:
                 result = holed
         if not result.isValid():
             raise CadQueryConversionError(f"face ${face.index}: face is invalid", code="geometry.face_invalid")
+        chart = self._spindle_charts.pop(face.index, None)
+        if chart is not None:
+            self._check_spindle_face(face, chart, result)
         return result
 
     def _face_uses_approximation(self, surface, loops) -> bool:
@@ -2718,14 +2906,52 @@ class CadQueryConverter:
                     f"face ${face.index} belongs to shell ${face.shell.index}, "
                     f"not ${shell.index}"
                 )
+        sewn_before = len(self._sewn_faces)
         try:
-            result = self._sew([(face.index, self._face(face, placement)) for face in faces])
+            built = [(face.index, self._face(face, placement)) for face in faces]
+            result = self._sew(built)
         except CadQueryConversionError:
             raise
         except Exception as error:
             raise CadQueryConversionError(
                 f"shell ${shell.index}: CadQuery could not sew the faces"
             ) from error
+        try:
+            return self._closed_components(shell, faces, result)
+        except CadQueryConversionError as open_shell:
+            # Repairing a face with stored fits can split one of its edges,
+            # and the split leaves noise at the level of OCCT's default sewing
+            # tolerance. A shell without a free edge in the source is sewn
+            # once more at the resolution of the model; the same checks apply.
+            if (open_shell.code != "geometry.shell_open"
+                    or not self.tolerance > _DEFAULT_SEWING_TOLERANCE
+                    or not self._source_closes(faces)):
+                raise
+            first = self._sewn_faces[sewn_before:]
+            del self._sewn_faces[sewn_before:]
+            try:
+                components = self._closed_components(
+                    shell, faces, self._sew(built, tolerance=self.tolerance))
+            except Exception:
+                self._sewn_faces[sewn_before:] = first
+                raise open_shell from None
+            self.resewn_shells.append({
+                "shell": shell.index, "faces": len(faces), "tolerance_mm": self.tolerance,
+            })
+            return components
+
+    def _source_closes(self, faces) -> bool:
+        """Whether no edge of the source faces is free: every coedge has a partner."""
+        for face in faces:
+            loops = self._linked_entities(
+                face.loop, LoopEntity, "next_loop", context=f"face ${face.index} loops")
+            for loop in loops:
+                if any(coedge.partner_coedge.is_null for coedge in self._coedges(loop)):
+                    return False
+        return True
+
+    def _closed_components(self, shell, faces, result):
+        """The closed shells that sewing made of the faces of one source shell."""
         if not result.isValid():
             raise CadQueryConversionError(f"shell ${shell.index}: shell is invalid")
 
@@ -2757,15 +2983,16 @@ class CadQueryConverter:
             self._check_shell_closure(component, shell.index, component_index)
         return components
 
-    def _sew(self, built):
+    def _sew(self, built, tolerance=None):
         """Sew converted faces as ``Shell.makeShell`` does, keeping their source faces.
 
         Sewing replaces the edges that two faces share, which makes new face
         shapes. The face that each source face became is kept so that
         ``source_faces`` can name the source face of a face of the result.
+        ``tolerance`` replaces OCCT's default sewing tolerance.
         """
         from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
-        sewing = BRepBuilderAPI_Sewing()
+        sewing = BRepBuilderAPI_Sewing() if tolerance is None else BRepBuilderAPI_Sewing(tolerance)
         for _, face in built:
             sewing.Add(face.wrapped)
         sewing.Perform()

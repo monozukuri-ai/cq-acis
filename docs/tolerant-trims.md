@@ -146,6 +146,65 @@ tolerant coedge boundaries still pass. This is local source-consistency and
 OCCT validity evidence; Inventor/current Model State and vendor equivalence
 remain unverified.
 
+## Tolerant topology outside the qualified view (unreleased)
+
+`NativeModel.tolerant_boundary(ref)` reads the record layout of
+`tvertex-vertex`, `tedge-edge` and `tcoedge-coedge` observed on ASM save
+versions 22400 to 23200. `tolerant_topology` remains the qualified ASM 22700 /
+embedded 22601 view and is tried first; the converter falls back to the layout
+only when that view does not apply. The layout admits:
+
+- a vertex flag of 0 to 2 and three scalars that are each -1 or non-negative;
+- an edge whose embedded version lies between 20000 and the save version of
+  its container;
+- a coedge that references a separate curve record, that carries an inline
+  curve without a qualified view, and that ends with an extension of 0 to 3.
+  ASM 22400 has no trailing field on the three records.
+
+It returns `None` for another entity or save version and raises
+`AcisModelError` for another layout. An inline curve without a view is stepped
+over as one balanced scope and two interval bounds; `inline_unqualified` names
+why it has no view. The curve stays in the raw record and is not used.
+
+Nothing is interpreted beyond the layout. A saved scalar is used only where the
+measured source geometry explains it, and neither a saved point nor a curve is
+moved:
+
+- **Tolerant vertex on tolerant edges.** The largest saved scalar must cover
+  the end of every incident curve (a stored fit adds its own fit tolerance) and
+  be at most one and a half times the largest of the measured exact end
+  distances and the saved scalars of the incident tolerant edges, plus one
+  model resolution.
+- **Tolerant vertex on ordinary edges only**, for a vertex read by the layout.
+  The legacy scalar is -1 and the remaining pair tightly encloses the measured
+  maximum of the exact incident ends, as in the ASM 22700 endpoint profile
+  above: no exact end lies beyond the inner scalar, the inner scalar exceeds the
+  maximum by at most one resolution, and the outer scalar exceeds the inner one
+  by at most one resolution. An unset inner scalar leaves the outer scalar to
+  enclose the maximum in the same way. The end of a stored fit must lie within
+  the outer scalar plus its own fit tolerance, and at least one incident curve
+  must be exact. The flag is not interpreted. A vertex read by the qualified
+  view keeps the rule of that view.
+- In both cases the complete incident star must be explicit, and the bound may
+  not reach the far end or the middle of an incident edge. Loose, underreported
+  or unexplained scalars relax nothing. `tolerant_vertex_bounds` records the
+  saved scalars, the incident star, the measured distances and the bound, which
+  is applied to the OCCT vertex at the saved source point.
+- Two trims that meet at a checked vertex are each held to that bound from the
+  saved point; inside its ball they can be a diameter apart.
+- The trim of a tolerant coedge read by the layout is projected on its support
+  and held to the saved scalar of its tolerant edge plus the model resolution,
+  recorded in `source_edge_tolerances`. A planar face with such a coedge is
+  built on its saved plane.
+
+These are bounded observed profiles, not a vendor-qualified interpretation of
+the TVERTEX, TEDGE or TCOEDGE fields.
+
+A saved `exp_par_cur` whose support the subtype index cannot resolve is not
+used. The trim is projected and held to the model resolution like a pcurve
+profile without a view, and the record is listed in `unresolved_saved_pcurves`.
+Other errors of a saved UV curve still stop the face.
+
 `pcurve_checks` contains every accepted curve-on-surface check and its applicable
 bound. `pcurve_max_deviation` is the maximum of these checks and can exceed the
 model resolution when a recorded source edge bound applies. `saved_pcurves`,

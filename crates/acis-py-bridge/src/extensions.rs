@@ -41,6 +41,8 @@ pub fn tolerant_to_python<'py>(
                 PyTuple::new(py, v.parameter_interval)?.into_any(),
                 reference_to_py(py, v.attachment)?,
                 optional_to_py(py, v.inline_curve.as_deref(), supported_curve_to_python)?,
+                v.inline_unqualified.clone().into_bound_py_any(py)?,
+                v.extension.into_bound_py_any(py)?,
             ],
         ),
     };

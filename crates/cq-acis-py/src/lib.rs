@@ -112,6 +112,27 @@ impl NativeModel {
         let view = acis_core::tolerant::decode(entity.raw(), version).map_err(model_error)?;
         optional_to_py(py, view.as_ref(), acis_py_bridge::tolerant_to_python)
     }
+    /// Layout-only view for ASM 22400 to 23200; saved scalars and inline
+    /// curves are not qualified.
+    fn tolerant_boundary<'py>(&self, reference: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let py = reference.py();
+        let Some(entity) = self
+            .inner
+            .resolve(reference_from_python(reference)?)
+            .map_err(model_error)?
+        else {
+            return Ok(py.None().into_bound(py));
+        };
+        let version = self
+            .inner
+            .metadata()
+            .save_version
+            .as_ref()
+            .and_then(|v| v.to_string().parse().ok())
+            .unwrap_or(0);
+        let view = acis_core::tolerant::boundary(entity.raw(), version).map_err(model_error)?;
+        optional_to_py(py, view.as_ref(), acis_py_bridge::tolerant_to_python)
+    }
     #[getter]
     fn subtype_table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let table = self

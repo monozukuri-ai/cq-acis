@@ -15,8 +15,8 @@ curve or surface; see [stored approximations](#stored-b-spline-approximations).
 | Cylinders | Circular and elliptical cylinders |
 | Circular cones | Supported trims, including a complete circular rim with a verifiable apex |
 | Elliptical cones | Two complete coaxial elliptic sections on the positive nappe, with aligned axes and the same minor/major ratio in `(0, 1)` |
-| Spheres | Closed loopless spheres, qualified periodic bands, and complete circular boundaries; intersecting holes and non-circular cuts are unsupported |
-| Tori | Regular ring tori, including closed loopless faces and qualified periodic bands; horn and spindle tori are unsupported |
+| Spheres | Closed loopless spheres, qualified periodic bands, complete circular boundaries, and trims that meet at a pole; intersecting holes and non-circular cuts are unsupported |
+| Tori | Regular ring tori, including closed loopless faces and qualified periodic bands; the outer branch of horn and spindle tori as described [below](#singular-points-of-analytic-supports-unreleased) |
 | Explicit NURBS | Experimental clamped, nonperiodic curves and surfaces in the profiles below |
 | Procedural ASM curves and surfaces | The saved B-spline fit, as derived geometry within its saved fit tolerance |
 | Tolerant topology and finite UV trims | Selected ASM profiles described in [tolerant trims](tolerant-trims.md) |
@@ -24,6 +24,34 @@ curve or surface; see [stored approximations](#stored-b-spline-approximations).
 Placements must be similarity transforms; general nonuniform scale and shear
 are unsupported. Loopless sphere/torus faces with finite saved ranges are
 rejected. General null-curve edges and multi-edge null loops are unsupported.
+
+## Singular points of analytic supports (unreleased)
+
+A sphere maps a whole iso-segment of its chart to each pole. Two trims that end
+at the same source vertex on a pole therefore keep distinct UV ends although
+they meet in 3D at the model resolution. That join is closed with a degenerated
+edge instead of being treated as a tolerant gap; it is recorded in
+`degenerate_edges` with the method `singular_point_of_source_support`. The two
+trims must name the same source vertex, and the UV segment between their ends
+must collapse to a point while its neighbouring iso-segments do not. A face
+whose interior contains a pole without a trim through it is not built this way.
+
+A torus whose tube radius is at least its positive major radius meets its own
+axis ("apple"; "horn" when the radii are equal). The source surface is the outer
+branch only. It is built as a chart of its own: periodic around the axis and
+bounded by the two latitudes where the tube meets the axis, so a boundary can
+never be closed the other way round the tube. Such a face is trimmed by its 3D
+curves; a saved UV curve on this surface is not qualified. The finished face
+must stay between those latitudes and cannot be larger than the complete band
+between its own extreme latitudes, otherwise conversion fails with
+`geometry.singular_torus_unsupported`. Accepted faces are listed in
+`spindle_torus_faces`. A negative tube radius only reverses the surface sense.
+A negative major radius (the inner branch, "lemon") stays unsupported, as does
+a face whose interior contains an axis point.
+
+OCCT represents the surface as a toroidal surface with a tube wider than its
+ring, restricted in latitude. Other kernels and exchange formats can require a
+different representation of such a surface.
 
 ## Qualified cylinder seams and shell closure (unreleased)
 
@@ -43,6 +71,19 @@ shell; a genuinely open shell is rejected even if its flag is already true.
 `shell_closure_checks` records the original flag and the checked component.
 Open auxiliary bodies are not omitted or promoted to solids. A valid primary
 body therefore does not by itself make complete-file conversion successful.
+
+## Sewing at the model resolution (unreleased)
+
+Faces are sewn at OCCT's default tolerance, 1e-6 mm. The repair of a face on a
+stored fit can split one of its edges, and the halves then differ from the whole
+edge of the neighbouring face by about that much. When the sewn shell is open
+(`geometry.shell_open`), the model resolution is larger than the default
+tolerance, and no edge of the source shell is free (every coedge has a partner),
+the same faces are sewn once more at the model resolution. The result passes the
+same incidence, closure and orientation checks, and `resewn_shells` records the
+source shell, its number of faces and the tolerance. If the second pass does not
+close the shell either, the first failure is reported. A shell that the default
+pass closes is never sewn again.
 
 ## Oblique cylinder sections and paired generator loops (unreleased)
 

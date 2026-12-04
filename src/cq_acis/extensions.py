@@ -30,6 +30,9 @@ class TolerantCoedge:
     parameter_interval: tuple[float, float]
     attachment: EntityRef
     inline_curve: SupportedCurve | None = None
+    # Set by NativeModel.tolerant_boundary only: why an inline curve has no view.
+    inline_unqualified: str | None = None
+    extension: int = 0
 
 
 @dataclass(frozen=True, slots=True)

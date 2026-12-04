@@ -76,4 +76,6 @@ Python の値を返しますが、元の Python オブジェクトの同一性�
 
 0.3.4 で追加: `NativeModel.spline_surface_pcurve(pcurve_ref, surface_ref)` は、[トレラントトリム](tolerant-trims.ja.md)に記載した限定的な `SplineSurfacePcurve` ビューを返します。
 
+未リリース: `NativeModel.tolerant_boundary(reference)` は、ASM 22400〜23200 の記録の並びから同じ型のビューを返します(保存値や inline 曲線は検定しません)。`TolerantCoedge.inline_unqualified` と `TolerantCoedge.extension` はこのビューが設定します。[トレラントトリム](tolerant-trims.ja.md)を参照してください。
+
 未公開: `TolerantCoedge.inline_curve` と `NativeModel.supported_curve()` は支持曲線と元の支持／UV の出典を保持します。[トレラントトリム](tolerant-trims.ja.md)を参照してください。
