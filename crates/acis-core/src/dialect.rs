@@ -23,10 +23,10 @@ pub enum Lineage {
 }
 
 /// Text save formats that were read from files.
-pub const VERIFIED_TEXT_VERSIONS: [u32; 37] = [
+pub const VERIFIED_TEXT_VERSIONS: [u32; 38] = [
     105, 106, 400, 500, 600, 700, 1100, 1300, 1400, 1600, 1700, 1900, 2000, 2100, 2200, 2400, 2500,
-    2600, 2700, 2800, 3000, 3100, 20800, 21200, 21500, 21900, 22100, 22200, 22300, 22400, 22500,
-    22600, 22700, 22800, 22900, 23000, 23200,
+    2600, 2700, 2800, 3000, 3100, 3300, 20800, 21200, 21500, 21900, 22100, 22200, 22300, 22400,
+    22500, 22600, 22700, 22800, 22900, 23000, 23200,
 ];
 
 /// Save formats of the `ACIS BinaryFile` container that were read from files.
@@ -199,6 +199,13 @@ impl Dialect {
     /// The cone stores its parameter scale (some 400 writers leave it out).
     pub fn cone_has_scale(&self) -> bool {
         self.save_version >= 400
+    }
+    /// The straight line may store its parameter scale as a number of its
+    /// own behind a unit direction. ACIS 3300 does; up to 3100 the length of
+    /// the direction is the scale. The formats in between were not read from
+    /// a file, so the number is taken when it is there.
+    pub fn straight_may_have_scale(&self) -> bool {
+        self.acis() && self.save_version > 3100
     }
     /// The edge stores the parameters of its two ends.
     pub fn edge_has_parameters(&self) -> bool {

@@ -470,6 +470,46 @@ fn layouts_of_each_family_decode_into_the_same_entities() {
     assert!(matches!(later.model.entities()[7], Entity::Transform(_)));
     assert!(later.model.diagnostics().is_empty());
 
+    // ACIS 3300: a straight line stores a unit direction and the scale of its
+    // parameter. The direction of the entity carries both, as it does in the
+    // formats that store one vector; a record without the number is read too.
+    const HEADER_LATER: &str = "4 Tool 9 ACIS 33.0 4 date\n1 1e-06 1e-10\nT @3 abc\n";
+    let scaled = parse(&format!(
+        "3300 0 1 0\n{HEADER_LATER}{}{}End-of-ACIS-data\n",
+        "-0 straight-curve $-1 -1 -1 $-1 1 2 3 0 0 -1 1000 F -0.5 I #\n",
+        "-1 straight-curve $-1 -1 -1 $-1 1 2 3 0 0 2 I I #\n",
+    ))
+    .unwrap();
+    let Entity::StraightCurve(line) = &scaled.model.entities()[0] else {
+        panic!()
+    };
+    assert_eq!(line.origin, (1., 2., 3.).into());
+    assert_eq!(line.direction, (0., 0., -1000.).into());
+    assert_eq!(
+        line.parameter_range,
+        Some(ParameterRange {
+            lower: Some(-0.5),
+            upper: None
+        })
+    );
+    let Entity::StraightCurve(plain) = &scaled.model.entities()[1] else {
+        panic!()
+    };
+    assert_eq!(plain.direction, (0., 0., 2.).into());
+    assert!(scaled.model.diagnostics().is_empty());
+    // A format that stores one vector has no place for the number.
+    let error = parse(&format!(
+        "3100 0 1 0\n{HEADER_LATER}straight-curve $-1 -1 -1 $-1 1 2 3 0 0 -1 1000 I I #\n"
+    ))
+    .unwrap_err();
+    assert_eq!(
+        kinds(&error),
+        (
+            SatErrorKind::Decode,
+            "record 0 (straight-curve) token 9: expected interval marker 'I' or 'F'"
+        )
+    );
+
     // ShapeManager text: an asmheader, a vertex flag from 21200 and a coedge
     // selector from 21800, and its own end marker.
     let asm = parse(concat!(

@@ -28,6 +28,7 @@ from cq_acis import (
     RawEntity,
     SatGraphError,
     SatParseError,
+    StraightCurveEntity,
     VertexEntity,
     build_entity_graph,
     decode_sat_model,
@@ -85,6 +86,26 @@ def as_later_acis(text: str, version: int, *, extension: str | None = None) -> s
             line = " ".join(fields) + " #"
         out.append(line)
     out.append("End-of-ACIS-data")
+    return "\n".join(out) + "\n"
+
+
+def with_line_scale(text: str, scale: float) -> str:
+    """Store the scale of every straight line as a field of its own.
+
+    The cube has unit directions, so the number goes behind the direction and
+    the end parameters of the edges are divided by it: the points stay.
+    """
+    out = []
+    for line in text.splitlines():
+        fields = line.split(" ")
+        if fields[0] == "straight-curve":
+            # type, attribute, id, integer, pattern, origin (3), direction (3) | scale | range
+            fields.insert(11, repr(scale))
+        elif fields[0] == "edge":
+            # type, attribute, id, integer, pattern, vertex, parameter, vertex, parameter ...
+            for at in (6, 8):
+                fields[at] = repr(float(fields[at]) / scale)
+        out.append(" ".join(fields))
     return "\n".join(out) + "\n"
 
 
@@ -244,6 +265,29 @@ class TestFamilies(unittest.TestCase):
                 self.assertEqual(edge.raw.entity_id is None, version < 700)
                 if OCP_AVAILABLE:
                     self.assertAlmostEqual(volume(model), SIDE ** 3, delta=1e-3)
+
+    def test_a_straight_line_with_its_scale_as_a_field_of_its_own(self) -> None:
+        # ACIS 3300 stores a unit direction and the scale of the parameter.
+        plain = as_later_acis(CUBE_700, 3300, extension="F")
+        scaled = with_line_scale(plain, 1000.0)
+        for text, length in ((plain, 1.0), (scaled, 1000.0)):
+            with self.subTest(length=length):
+                model = parse_sat_model(text)
+                self.assertEqual(codes(model), [])
+                lines = [e for e in model.entities if isinstance(e, StraightCurveEntity)]
+                self.assertEqual(len(lines), 12)
+                for line in lines:
+                    # A point of the line is origin + t * direction in every format.
+                    self.assertAlmostEqual(line.direction.magnitude, length)
+                edge = next(e for e in model.entities if isinstance(e, EdgeEntity))
+                self.assertAlmostEqual(
+                    (edge.end_parameter - edge.start_parameter) * length, SIDE)
+                if OCP_AVAILABLE:
+                    self.assertAlmostEqual(volume(model), SIDE ** 3, delta=1e-3)
+        # A format that stores one vector has no place for the number.
+        with self.assertRaisesRegex(
+                EntityDecodeError, r"\(straight-curve\).*expected interval marker"):
+            parse_sat_model(scaled.replace("3300", "3100", 1))
 
     def test_fields_of_one_family_are_not_read_as_another(self) -> None:
         later = as_later_acis(CUBE_700, 2700)

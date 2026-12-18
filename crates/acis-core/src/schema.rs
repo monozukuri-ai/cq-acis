@@ -404,11 +404,20 @@ fn read(
             entity
         }
         "straight-curve" => {
+            let pattern = pattern(cursor, dialect)?;
+            let origin = cursor.vector()?;
+            let mut direction = cursor.vector()?;
+            // A point of the line is `origin + t * direction`. Where the
+            // scale of `t` is a number of its own, the direction takes it up,
+            // as it does in the formats that store one vector.
+            if dialect.straight_may_have_scale() && cursor.next_is_number() {
+                direction = direction * cursor.number()?;
+            }
             let entity = Entity::StraightCurve(StraightCurveEntity {
                 raw: raw.clone(),
-                pattern: pattern(cursor, dialect)?,
-                origin: cursor.vector()?,
-                direction: cursor.vector()?,
+                pattern,
+                origin,
+                direction,
                 parameter_range: range(cursor, dialect)?,
             });
             cursor.finish()?;

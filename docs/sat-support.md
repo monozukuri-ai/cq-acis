@@ -22,7 +22,7 @@ from ACIS 7.0 and counts from 20800.
 | Family | Save formats that are read | Read from files |
 | --- | --- | --- |
 | ACIS up to 7.0 | 105 to 1099 | 105, 106, 400, 500, 600, 700 |
-| ACIS 11 and later | 1100 to 9999 | 1100, 1300, 1400, 1600, 1700, 1900, 2000, 2100, 2200, 2400, 2500, 2600, 2700, 2800, 3000, 3100 |
+| ACIS 11 and later | 1100 to 9999 | 1100, 1300, 1400, 1600, 1700, 1900, 2000, 2100, 2200, 2400, 2500, 2600, 2700, 2800, 3000, 3100, 3300 |
 | ShapeManager | 20800 to 29999 | 20800, 21200, 21500, 21900, 22100, 22200, 22300, 22400, 22500, 22600, 22700, 22800, 22900, 23000, 23200 |
 
 A number inside a band that was not read from a file before is read with the
@@ -92,12 +92,19 @@ follows depends on the save format:
 | Parameter ranges of curves and surfaces | 106 and later |
 | Senses and chart flags as words; the numbers 0 and 1 before | 400 and later |
 | Parameter scale of a `cone` (some writers of 400 leave it out) | 400 and later |
+| Parameter scale of a `straight-curve` as a number of its own, behind a unit direction | ACIS 3300 (read from 3200 on when the number is there) |
 | End parameters and convexity of an `edge` | 500 and later |
 | Flag in front of the point of a `vertex` | ShapeManager 21200 and later |
 | Selector in front of the pcurve of a `coedge` | ShapeManager 21800 and later |
 
 The tails of ACIS 1100 and later are kept in `RawEntity.values` of the typed
 entity and are not interpreted.
+
+A point of a straight line is `origin + t * direction`. Up to ACIS 3100 the
+record stores one direction vector whose length is the scale of `t`. ACIS 3300
+stores a unit direction and the scale as two fields (since 0.4.11);
+`StraightCurveEntity.direction` is their product, so the entity reads the same
+in every format, and the two fields stay in `RawEntity.values`.
 
 ## Typed records
 
