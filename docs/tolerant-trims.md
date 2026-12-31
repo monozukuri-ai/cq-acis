@@ -22,7 +22,12 @@ remain unchanged. See the [model API](model-api.md).
 - The complete face trim must remain inside the finite support domain.
   Out-of-domain trims reject the face; they are not clipped. Saved charts and
   intervals allow at most `1e-10` parameter roundoff (or 64 ULP for larger UV
-  coordinates), separately from geometric precision.
+  coordinates), separately from geometric precision. Since 0.4.12 a trim past
+  that roundoff is kept, unclipped, when it stays inside the knot domain and
+  the strip of the support between the edge of the saved range and the far
+  side of the excess is no wider than the original model's `resabs`;
+  `trim_range_excesses` records it (see
+  [geometry support](geometry-support.md#trims-at-the-edge-of-a-saved-range-0412)).
 - An open, non-rational, degree-1 or degree-3 `exp_par_cur` can supply its saved
   UV spline when it references the same explicit spline definition as the face.
   Curve sense `C(-t)` and the supporting surface's normal sense are retained

@@ -212,6 +212,80 @@ class BoundedSurfaceTests(unittest.TestCase):
         with self.assertRaises(a.CadQueryConversionError):
             a.CadQueryConverter(source)._face(source.entities[0], _Placement(None, 1.))
 
+    def test_trim_within_the_model_resolution_of_the_saved_range_is_kept(self):
+        from types import SimpleNamespace
+        from OCP.Geom import Geom_RectangularTrimmedSurface
+        from OCP.Geom2d import Geom2d_BezierCurve
+        from OCP.TColgp import TColgp_Array1OfPnt2d
+        from OCP.gp import gp_Pnt2d
+
+        def trim(*points):
+            poles = TColgp_Array1OfPnt2d(1, len(points))
+            for i, point in enumerate(points, 1):
+                poles.SetValue(i, gp_Pnt2d(*point))
+            return Geom2d_BezierCurve(poles)
+
+        source = polygon_face()
+        converter = a.CadQueryConverter(source)
+        self.assertEqual(converter.tolerance, 1e-6)
+        support = converter._bspline_geometry(source.entities[1], _Placement(None, 1.))
+
+        def chart(*bounds):
+            return SimpleNamespace(surface=Geom_RectangularTrimmedSurface(support, *bounds),
+                                   uv_bounds=bounds, source_surface=1)
+
+        code = "geometry.spline_trim_outside_domain"
+        geometry = chart(.1, .9, .1, .9)
+        # The support is the plane (2u, 3v, 0): 3e-7 past the range in V is a
+        # strip 9e-7 wide, inside the resolution of 1e-6.
+        along = trim((.2, .9 + 3e-7), (.8, .9 + 3e-7))
+        with self.assertRaises(a.CadQueryConversionError) as caught:
+            a.CadQueryConverter._check_uv_trim(along, 0., 1., geometry.uv_bounds, 7)
+        self.assertEqual(caught.exception.code, code)
+        converter._check_trim_range(along, 0., 1., geometry, 7)
+        record, = converter.trim_range_excesses
+        self.assertEqual((record["loop"], record["surface"]), (7, 1))
+        self.assertEqual(record["uv_excess"][0], 0.)
+        self.assertAlmostEqual(record["uv_excess"][1], 3e-7, places=15)
+        self.assertAlmostEqual(record["width_mm"], 9e-7, places=13)
+        self.assertEqual(record["resolution_mm"], 1e-6)
+        # A trim inside the range leaves no record.
+        converter._check_trim_range(trim((.2, .9), (.8, .9)), 0., 1., geometry, 7)
+        self.assertEqual(len(converter.trim_range_excesses), 1)
+        for name, curve, bounds in [
+                # 4e-7 in V is a strip 1.2e-6 wide.
+                ("wider than the resolution", trim((.2, .9 + 4e-7), (.8, .9 + 4e-7)), (.1, .9, .1, .9)),
+                # 3e-7 in U and in V: 6e-7 and 9e-7 at the corner.
+                ("both directions add up", trim((.1 - 3e-7, .5), (.5, .9 + 3e-7)), (.1, .9, .1, .9)),
+                # Only a control point leaves the range; the box of the strict check counts it.
+                ("control point", trim((.2, .2), (.5, .9 + 1e-6), (.8, .2)), (.1, .9, .1, .9)),
+                ("past the knots", trim((.2, 1. + 3e-7), (.8, 1. + 3e-7)), (0., 1., 0., 1.))]:
+            with self.subTest(name), self.assertRaises(a.CadQueryConversionError) as caught:
+                converter._check_trim_range(curve, 0., 1., chart(*bounds), 7)
+            self.assertEqual(caught.exception.code, code)
+        self.assertEqual(len(converter.trim_range_excesses), 1)
+
+    def test_face_with_a_trim_at_the_edge_of_its_saved_range(self):
+        # The apex of the triangle is 4e-7 past the saved range in V: a strip
+        # 1.2e-6 mm wide for the apex alone, 7e-7 mm for the trims as OCCT
+        # places them on the bounded support.
+        triangle = ((.2, .2), (.8, .2), (.5, .8))
+        source = polygon_face(triangle, bounds=(.1, .9, .1, .8 - 4e-7))
+        converter = a.CadQueryConverter(source)
+        shape = converter._face(source.entities[0], _Placement(None, 1.))
+        self.assertTrue(shape.isValid())
+        self.assertEqual(len(shape.Edges()), 3)
+        self.assertAlmostEqual(shape.Area(), 1.08, places=6)
+        self.assertEqual(len(converter.trim_range_excesses), 2)
+        for record in converter.trim_range_excesses:
+            self.assertGreater(record["uv_excess"][1], 1e-10)
+            self.assertLessEqual(record["width_mm"], converter.tolerance)
+        self.assertLessEqual(converter.pcurve_max_deviation, converter.tolerance)
+        # Past the resolution the trim is turned down as before.
+        source = polygon_face(triangle, bounds=(.1, .9, .1, .8 - 1e-6))
+        with self.assertRaises(a.CadQueryConversionError):
+            a.CadQueryConverter(source)._face(source.entities[0], _Placement(None, 1.))
+
     def test_interior_excursion_cannot_pass_endpoint_only_validation(self):
         from OCP.Geom2d import Geom2d_BezierCurve
         from OCP.TColgp import TColgp_Array1OfPnt2d

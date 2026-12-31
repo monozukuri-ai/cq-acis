@@ -226,6 +226,28 @@ well, with the bound of the vertex as its tolerance. The curves and their trim
 intervals are unchanged, and an end beyond its checked bound is an error as
 before.
 
+## Trims at the edge of a saved range (0.4.12)
+
+A spline surface can be saved with a finite U/V range, a part of its knot
+domain, and the complete trim of a face on it has to stay inside that range.
+A boundary that runs along an edge of the range can leave it by the precision
+of its own numbers: the range and the boundary are saved separately, and a UV
+curve from the projector is an approximation. Earlier releases allowed `1e-10`
+of a parameter and turned down the rest with
+`geometry.spline_trim_outside_domain`, so one such boundary stopped the body.
+
+The excess is now measured across the support as well. The box of the complete
+trim, spline control points included, gives the excess in U and in V. Where
+the box stays inside the knot domain, the distance between the support on the
+range edge and on the far side of the excess is taken along the extent of the
+trim, and the widths of the two directions add up. A trim whose strip is no
+wider than the model resolution is kept as it is: it is not clipped or moved,
+the support does not change, and the UV curve is checked against the 3D
+boundary as before. `trim_range_excesses` records the loop, the surface, the
+excess and the width. A trim that leaves the knot domain or enters a wider
+strip is turned down as before, and the bound of a tolerant edge does not
+widen the range.
+
 ## Explicit NURBS profiles
 
 - **SAT 700:** direct `exactsur` surfaces with `nubs` or `nurbs`, open clamped

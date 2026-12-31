@@ -313,6 +313,7 @@ class CadQueryConverter:
         self.tolerant_endpoints: list[dict] = []
         self.tolerant_boundaries: list[dict] = []
         self.bounded_surface_faces: list[dict] = []
+        self.trim_range_excesses: list[dict] = []
         self.saved_pcurves: list[dict] = []
         self.unresolved_saved_pcurves: list[dict] = []
         # The surface whose parameters were last inverted, with its analysis.
@@ -1526,7 +1527,7 @@ class CadQueryConverter:
                     shift[1] = -round((uv_start[1] + uv_end[1]) / (4 * math.pi)) * 2 * math.pi
                 pcurve.Translate(gp_Vec2d(*shift))
                 if getattr(geometry, "uv_bounds", None) is not None:
-                    self._check_uv_trim(pcurve, first, last, geometry.uv_bounds, loop_index)
+                    self._check_trim_range(pcurve, first, last, geometry, loop_index)
                 # OCCT's projector can return an approximation and its output
                 # tolerance is not exposed by the Python binding. Independently
                 # bound same-parameter deviation before attaching that curve.
@@ -1595,7 +1596,7 @@ class CadQueryConverter:
                             continue
                         if getattr(geometry, "uv_bounds", None) is not None:
                             try:
-                                self._check_uv_trim(sampled, first, last, geometry.uv_bounds, loop_index)
+                                self._check_trim_range(sampled, first, last, geometry, loop_index)
                             except CadQueryConversionError:
                                 break
                         pcurve, check, shift = sampled, resampled, moved
@@ -1623,7 +1624,7 @@ class CadQueryConverter:
                             coedge=coedge.index, pcurve=saved.raw.index,
                             original_deviation_mm=check.MaxDistance(), **certificate))
                         if getattr(geometry, 'uv_bounds', None) is not None:
-                            self._check_uv_trim(pcurve, first, last, geometry.uv_bounds, loop_index)
+                            self._check_trim_range(pcurve, first, last, geometry, loop_index)
                         check.Perform(Adaptor3d_CurveOnSurface(
                             Geom2dAdaptor_Curve(pcurve, first, last), GeomAdaptor_Surface(surface)))
                 if not check.IsDone() or not math.isfinite(check.MaxDistance()) or check.MaxDistance() > limit:
@@ -2049,6 +2050,85 @@ class CadQueryConverter:
                 raise CadQueryConversionError(
                     f"loop ${loop_index}: complete trim is not inside saved spline UV bounds",
                     code="geometry.spline_trim_outside_domain")
+
+    def _check_trim_range(self, pcurve, first, last, geometry, loop_index):
+        """Hold a complete trim to the saved UV range of its spline support.
+
+        A boundary can run along an edge of the saved range and leave it by
+        the precision of the numbers it was saved or projected with. The
+        support goes on past that edge, inside its knot domain. Such a trim is
+        kept as it is, neither clipped nor moved, when the strip of the
+        support it enters is no wider than the model resolution: the modeller
+        does not tell the two sides of that strip apart. The excess is
+        recorded. A trim that leaves the knot domain, or enters a wider strip,
+        stops the face as before.
+        """
+        try:
+            self._check_uv_trim(pcurve, first, last, geometry.uv_bounds, loop_index)
+            return
+        except CadQueryConversionError:
+            excess = self._trim_range_excess(pcurve, first, last, geometry)
+            if excess is None or not excess["width_mm"] <= self.tolerance:
+                raise
+        self.trim_range_excesses.append({
+            "loop": loop_index, "surface": getattr(geometry, "source_surface", None), **excess,
+            "resolution_mm": self.tolerance,
+            "method": "unclipped trim; strip of the unchanged support past the saved range "
+                      "held to the model resolution"})
+
+    @staticmethod
+    def _trim_range_excess(pcurve, first, last, geometry, samples=16):
+        """How far a complete trim leaves the saved range: in UV and across the support.
+
+        The UV excess is that of the conservative box of the strict check,
+        spline control points included, so it covers the whole trim. The width
+        is the largest distance between the support on the range edge and on
+        the far side of the excess, taken along the extent of the trim.
+        ``None`` when the trim cannot be bounded or leaves the knot domain.
+        """
+        from OCP.Bnd import Bnd_Box2d
+        from OCP.BndLib import BndLib_Add2dCurve
+        from OCP.Geom import Geom_RectangularTrimmedSurface
+        from OCP.gp import gp_Pnt
+        bounds = geometry.uv_bounds
+        surface = geometry.surface
+        support = surface.BasisSurface() if isinstance(surface, Geom_RectangularTrimmedSurface) else surface
+        try:
+            box = Bnd_Box2d()
+            BndLib_Add2dCurve.Add_s(pcurve, first, last, 0., box)
+            box.SetGap(0.)
+            xmin, ymin, xmax, ymax = box.Get()
+            knots = support.Bounds()
+            extent = ((xmin, xmax), (ymin, ymax))
+            if not all(math.isfinite(value) for pair in extent for value in pair):
+                return None
+            excess, width = [0., 0.], 0.
+            near, far = gp_Pnt(), gp_Pnt()
+            for d in (0, 1):
+                lower, upper = bounds[2 * d], bounds[2 * d + 1]
+                low, high = extent[d]
+                roundoff = max(1e-10, 64 * math.ulp(max(1., abs(knots[2 * d]), abs(knots[2 * d + 1]))))
+                if low < knots[2 * d] - roundoff or high > knots[2 * d + 1] + roundoff:
+                    return None  # The support has nothing past its knots.
+                # The trim along the edge, inside the saved range of the other direction.
+                along = [min(max(value, bounds[2 * (1 - d)]), bounds[2 * (1 - d) + 1]) for value in extent[1 - d]]
+                for edge, beyond in ((lower, low), (upper, high)):
+                    beyond = min(max(beyond, knots[2 * d]), knots[2 * d + 1])
+                    if (edge - beyond if edge is lower else beyond - edge) <= 0.:
+                        continue
+                    excess[d] = max(excess[d], abs(beyond - edge))
+                    strip = 0.
+                    for i in range(samples + 1):
+                        other = along[0] + (along[1] - along[0]) * i / samples
+                        support.D0(*((edge, other) if d == 0 else (other, edge)), near)
+                        support.D0(*((beyond, other) if d == 0 else (other, beyond)), far)
+                        strip = max(strip, near.Distance(far))
+                    width += strip
+            if not math.isfinite(width):
+                return None
+        except Exception:  # OCP raises unrelated Standard_* classes.
+            return None
+        return {"uv_excess": tuple(excess), "width_mm": width}
 
     def _wire(
         self,
