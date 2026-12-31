@@ -1,7 +1,9 @@
 """Analytic oracles for bounded UV trims and saved tolerant boundaries."""
 from dataclasses import replace
 import math
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import cq_acis as a
 from cq_acis.cadquery import _Placement
@@ -70,7 +72,8 @@ def boundary(spline=False, edge_reversed=False, coedge_reversed=False):
     ])
 
 
-def polygon_face(uv=((.2, .2), (.8, .2), (.8, .8), (.2, .8)), bounds=(.1, .9, .1, .9)):
+def polygon_face(uv=((.2, .2), (.8, .2), (.8, .8), (.2, .8)), bounds=(.1, .9, .1, .9), heights=None):
+    # heights lifts single vertices off the support, which is the plane z = 0.
     surface = a.BSplineSurfaceEntity(raw(1, "spline-surface"), N, 1, 1,
         (0., 1.), (0., 1.), (2, 2), (2, 2), 2, 2,
         (a.Vec3(0, 0, 0), a.Vec3(2, 0, 0), a.Vec3(0, 3, 0), a.Vec3(2, 3, 0)),
@@ -81,8 +84,8 @@ def polygon_face(uv=((.2, .2), (.8, .2), (.8, .8), (.2, .8)), bounds=(.1, .9, .1
         j = (i + 1) % len(uv)
         prev = (i - 1) % len(uv)
         base, following = 3 + 5 * i, 3 + 5 * j
-        point = a.Vec3(2 * u, 3 * v, 0)
-        end = a.Vec3(2 * uv[j][0], 3 * uv[j][1], 0)
+        point = a.Vec3(2 * u, 3 * v, heights[i] if heights else 0)
+        end = a.Vec3(2 * uv[j][0], 3 * uv[j][1], heights[j] if heights else 0)
         entries.extend([
             a.CoedgeEntity(raw(base, "coedge"), N, R(following), R(3 + 5 * prev), N,
                            R(base + 1), False, R(2), N),
@@ -305,6 +308,281 @@ class BoundedSurfaceTests(unittest.TestCase):
             for direction in ("u_range", "v_range"):
                 with self.subTest(direction=direction, bounds=(lower, upper)), self.assertRaises(ValueError):
                     replace(surface, **{direction: a.ParameterRange(lower, upper)}).validate()
+
+
+class SampledTrimTests(unittest.TestCase):
+    """Surface parameters sampled along a boundary, where the projector's own curve is not usable."""
+
+    triangle = ((.2, .2), (.8, .2), (.5, .8))
+
+    @staticmethod
+    def shifted_projector(u=0., v=0.):
+        # OCCT's projector, with its result moved in UV: an approximation that is off.
+        from OCP.GeomProjLib import GeomProjLib
+        from OCP.gp import gp_Vec2d
+        real = GeomProjLib.Curve2d_s
+
+        def project(*arguments):
+            pcurve = real(*arguments)
+            if pcurve is not None:
+                pcurve.Translate(gp_Vec2d(u, v))
+            return pcurve
+        return patch.object(GeomProjLib, "Curve2d_s", project)
+
+    @staticmethod
+    def collapsing_patch():
+        # A bilinear patch whose edge u = 1 is the single point (10, 5, 0):
+        # there every v gives that point. Across it the patch is 10 (1 - u) wide.
+        from OCP.Geom import Geom_BSplineSurface
+        from OCP.TColgp import TColgp_Array2OfPnt
+        from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+        from OCP.gp import gp_Pnt
+        poles = TColgp_Array2OfPnt(1, 2, 1, 2)
+        for (i, j), point in {(1, 1): (0, 0, 0), (1, 2): (0, 10, 0),
+                              (2, 1): (10, 5, 0), (2, 2): (10, 5, 0)}.items():
+            poles.SetValue(i, j, gp_Pnt(*point))
+        knots, multiplicities = TColStd_Array1OfReal(1, 2), TColStd_Array1OfInteger(1, 2)
+        for index, knot in enumerate((0., 1.), 1):
+            knots.SetValue(index, knot)
+            multiplicities.SetValue(index, 2)
+        return Geom_BSplineSurface(poles, knots, knots, multiplicities, multiplicities, 1, 1)
+
+    @staticmethod
+    def polyline(*points, dimension=2):
+        # A degree 1 spline through the points, one span between two of them.
+        from OCP.Geom import Geom_BSplineCurve
+        from OCP.Geom2d import Geom2d_BSplineCurve
+        from OCP.TColgp import TColgp_Array1OfPnt, TColgp_Array1OfPnt2d
+        from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+        from OCP.gp import gp_Pnt, gp_Pnt2d
+        poles = (TColgp_Array1OfPnt2d if dimension == 2 else TColgp_Array1OfPnt)(1, len(points))
+        knots = TColStd_Array1OfReal(1, len(points))
+        multiplicities = TColStd_Array1OfInteger(1, len(points))
+        for index, point in enumerate(points, 1):
+            poles.SetValue(index, (gp_Pnt2d if dimension == 2 else gp_Pnt)(*point))
+            knots.SetValue(index, float(index - 1))
+            multiplicities.SetValue(index, 2 if index in (1, len(points)) else 1)
+        return (Geom2d_BSplineCurve if dimension == 2 else Geom_BSplineCurve)(poles, knots, multiplicities, 1)
+
+    def test_sample_where_the_support_runs_out_to_a_point_takes_its_free_parameter_from_its_neighbour(self):
+        from OCP.Geom import Geom_Line, Geom_TrimmedCurve
+        from OCP.gp import gp_Dir, gp_Pnt
+
+        surface = self.collapsing_patch()
+        # The boundary is the line v = 0.25 of the patch, to the point and from it.
+        for name, start, end in (("to the point", (0, 2.5, 0), (10, 5, 0)),
+                                 ("from the point", (10, 5, 0), (0, 2.5, 0))):
+            with self.subTest(name):
+                length = math.dist(start, end)
+                direction = gp_Dir(*((e - s) / length for s, e in zip(start, end)))
+                curve = Geom_TrimmedCurve(Geom_Line(gp_Pnt(*start), direction), 0., length)
+                pcurve = a.CadQueryConverter._sampled_pcurve(
+                    curve, surface, 0., length, (None, None), 1e-6, 33)
+                deviation = 0.
+                for i in range(401):
+                    t = length * i / 400
+                    uv = pcurve.Value(t)
+                    self.assertAlmostEqual(uv.Y(), .25, places=9)
+                    deviation = max(deviation, curve.Value(t).Distance(surface.Value(uv.X(), uv.Y())))
+                self.assertLess(deviation, 1e-9)
+
+    def test_control_points_of_sampled_parameters_are_held_to_the_saved_range(self):
+        from OCP.Bnd import Bnd_Box2d
+        from OCP.BndLib import BndLib_Add2dCurve
+
+        source = polygon_face()
+        converter = a.CadQueryConverter(source)
+        support = converter._bspline_geometry(source.entities[1], _Placement(None, 1.))
+        # A boundary that climbs to the edge v = 0.9 of the saved range and
+        # runs along it: (2u, 3v, 0) through (0.2, 0.2), (0.4, 0.9), (0.8, 0.9).
+        curve = self.polyline((.4, .6, 0.), (.8, 2.7, 0.), (1.6, 2.7, 0.), dimension=3)
+        bounds = (.1, .9, .1, .9)
+
+        def top(pcurve):
+            box = Bnd_Box2d()
+            BndLib_Add2dCurve.Add_s(pcurve, 0., 2., 0., box)
+            box.SetGap(0.)
+            return box.Get()[3]
+
+        free = a.CadQueryConverter._sampled_pcurve(curve, support, 0., 2., (None, None), 1e-6, 33)
+        held = a.CadQueryConverter._sampled_pcurve(
+            curve, support, 0., 2., (None, None), 1e-6, 33, bounds=bounds)
+        # The interpolation overshoots the corner of the boundary, past the range.
+        overshoot = top(free) - .9
+        self.assertGreater(overshoot, 1e-3)
+        with self.assertRaises(a.CadQueryConversionError):
+            a.CadQueryConverter._check_uv_trim(free, 0., 2., bounds, 7)
+        self.assertLessEqual(top(held), .9 + 1e-12)
+        a.CadQueryConverter._check_uv_trim(held, 0., 2., bounds, 7)
+        # Only the overshoot moved, and no further than it reached.
+        moved = max(free.Value(2. * i / 400).Distance(held.Value(2. * i / 400)) for i in range(401))
+        self.assertGreater(moved, 0.)
+        self.assertLessEqual(moved, overshoot)
+        for t in (0., 2.):
+            self.assertLess(free.Value(t).Distance(held.Value(t)), 1e-12)
+        # A boundary that is itself past the range keeps its excess: the
+        # interpolation is held to what the samples reach, here v = 0.9.
+        narrow = (.1, .9, .1, .9 - 1e-3)
+        past = a.CadQueryConverter._sampled_pcurve(
+            curve, support, 0., 2., (None, None), 1e-6, 33, bounds=narrow)
+        self.assertAlmostEqual(top(past), .9, places=12)
+        with self.assertRaises(a.CadQueryConversionError):
+            a.CadQueryConverter._check_uv_trim(past, 0., 2., narrow, 7)
+        # A direction that is periodic is left alone: the caller places it by its period.
+        turned = a.CadQueryConverter._sampled_pcurve(
+            curve, support, 0., 2., (None, 1.), 1e-6, 33, bounds=bounds)
+        self.assertAlmostEqual(top(turned), top(free), places=12)
+
+    def test_parameters_sampled_for_a_saved_range_stay_inside_the_knot_domain(self):
+        source = polygon_face()
+        converter = a.CadQueryConverter(source)
+        support = converter._bspline_geometry(source.entities[1], _Placement(None, 1.))
+        # A boundary 3e-7 mm outside the edge v = 1 of the support (2u, 3v, 0):
+        # past the knots the support has nothing, and its nearest point is on the edge.
+        curve = self.polyline((.4, 3. + 3e-7, 0.), (1.6, 3. + 3e-7, 0.), dimension=3)
+        whole = (0., 1., 0., 1.)
+
+        def reach(pcurve):
+            top, deviation = 0., 0.
+            for i in range(101):
+                uv = pcurve.Value(i / 100)
+                top = max(top, uv.Y())
+                deviation = max(deviation, curve.Value(i / 100).Distance(support.Value(uv.X(), uv.Y())))
+            return top, deviation
+
+        for name, sample in (
+                ("evenly spaced", lambda **bounds: a.CadQueryConverter._sampled_pcurve(
+                    curve, support, 0., 1., (None, None), 1e-6, 33, **bounds)),
+                ("span by span", lambda **bounds: a.CadQueryConverter._span_sampled_pcurve(
+                    curve, support, 0., 1., (None, None), 1e-6, **bounds))):
+            with self.subTest(name):
+                top, deviation = reach(sample(bounds=whole))
+                self.assertLessEqual(top, 1.)
+                self.assertAlmostEqual(deviation, 3e-7, places=12)
+                converter._check_trim_range(sample(bounds=whole), 0., 1., SimpleNamespace(
+                    surface=support, uv_bounds=whole, source_surface=1), 7)
+                # Without a range to hold, the parameters are those of the projection, as before.
+                top, deviation = reach(sample())
+                self.assertAlmostEqual(top, 1. + 1e-7, places=12)
+                self.assertLess(deviation, 1e-12)
+        self.assertEqual(converter.trim_range_excesses, [])
+
+    def test_span_by_span_parameters_leave_a_boundary_that_ends_on_a_collapsed_edge_to_the_even_samples(self):
+        surface = self.collapsing_patch()
+        # The line v = 0.25 of the patch, to 1e-7 mm before the point: the
+        # patch is 1e-7 mm wide there, so v and its derivative mean nothing.
+        end = 1. - 1e-8
+        curve = self.polyline((0., 2.5, 0.), (5., 3.75, 0.), (10. * end, 2.5 + 2.5 * end, 0.), dimension=3)
+        self.assertIsNone(a.CadQueryConverter._span_sampled_pcurve(
+            curve, surface, 0., 2., (None, None), 1e-6))
+        pcurve = a.CadQueryConverter._sampled_pcurve(curve, surface, 0., 2., (None, None), 1e-6, 33)
+        for i in range(201):
+            self.assertAlmostEqual(pcurve.Value(i / 100).Y(), .25, places=6)
+        # Away from the point the span by span parameters are used as before.
+        short = self.polyline((0., 2.5, 0.), (5., 3.75, 0.), (8., 4.5, 0.), dimension=3)
+        self.assertIsNotNone(a.CadQueryConverter._span_sampled_pcurve(
+            short, surface, 0., 2., (None, None), 1e-6))
+
+    def test_strip_past_the_saved_range_is_measured_span_by_span(self):
+        from types import SimpleNamespace
+        from OCP.Geom2d import Geom2d_BezierCurve
+        from OCP.TColgp import TColgp_Array1OfPnt2d
+        from OCP.gp import gp_Pnt2d
+
+        def line(start, end):
+            poles = TColgp_Array1OfPnt2d(1, 2)
+            poles.SetValue(1, gp_Pnt2d(*start))
+            poles.SetValue(2, gp_Pnt2d(*end))
+            return Geom2d_BezierCurve(poles)
+
+        source = polygon_face()
+        converter = a.CadQueryConverter(source)
+        self.assertEqual(converter.tolerance, 1e-6)
+        code = "geometry.spline_trim_outside_domain"
+        # The patch is 10 (1 - u) wide. A trim along the edge v = 0.25 of the
+        # saved range that leaves it by 5e-4 on its last span, where u is past
+        # 0.9999: the strip it enters is at most 5e-7 mm wide there.
+        narrowing = SimpleNamespace(surface=self.collapsing_patch(), uv_bounds=(0., 1., 0., .25), source_surface=1)
+        trim = self.polyline((0., .25), (.9999, .25), (1., .25 + 5e-4))
+        converter._check_trim_range(trim, 0., 2., narrowing, 7)
+        record, = converter.trim_range_excesses
+        self.assertAlmostEqual(record["uv_excess"][1], 5e-4, places=12)
+        self.assertAlmostEqual(record["width_mm"], 5e-7, places=12)
+        # The same excess on one span that starts at u = 0: there the strip is 5e-3 mm wide.
+        with self.assertRaises(a.CadQueryConversionError) as caught:
+            converter._check_trim_range(line((0., .25), (1., .25 + 5e-4)), 0., 1., narrowing, 7)
+        self.assertEqual(caught.exception.code, code)
+        # A last span that leaves the range further, into a wider strip.
+        with self.assertRaises(a.CadQueryConversionError) as caught:
+            converter._check_trim_range(
+                self.polyline((0., .25), (.9999, .25), (1., .25 + 5e-3)), 0., 2., narrowing, 7)
+        self.assertEqual(caught.exception.code, code)
+        # On the plane (2u, 3v, 0): 3e-7 past the range in U on one span and in
+        # V on another are strips of 6e-7 and 9e-7, each inside the resolution.
+        # On one span the two add up to 1.5e-6, as before.
+        support = converter._bspline_geometry(source.entities[1], _Placement(None, 1.))
+        plane = SimpleNamespace(surface=support, uv_bounds=(.1, .9, .1, .9), source_surface=1)
+        converter._check_trim_range(
+            self.polyline((.1 - 3e-7, .5), (.3, .7), (.5, .9 + 3e-7)), 0., 2., plane, 7)
+        self.assertAlmostEqual(converter.trim_range_excesses[-1]["width_mm"], 9e-7, places=13)
+        with self.assertRaises(a.CadQueryConversionError) as caught:
+            converter._check_trim_range(line((.1 - 3e-7, .5), (.5, .9 + 3e-7)), 0., 1., plane, 7)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(len(converter.trim_range_excesses), 2)
+
+    def test_projected_trim_past_the_saved_range_is_replaced_by_sampled_parameters(self):
+        # The boundary itself is inside the range: its apex is 1e-9 below the
+        # edge v = 0.8 + 1e-9. The projector's curve is 5e-7 past it, a strip
+        # 1.5e-6 mm wide, more than the resolution of 1e-6.
+        bounds = (.1, .9, .1, .8 + 1e-9)
+        source = polygon_face(self.triangle, bounds=bounds)
+        converter = a.CadQueryConverter(source)
+        with self.shifted_projector(v=5e-7):
+            shape = converter._face(source.entities[0], _Placement(None, 1.))
+        self.assertTrue(shape.isValid())
+        self.assertEqual(len(shape.Edges()), 3)
+        self.assertAlmostEqual(shape.Area(), 1.08, places=6)
+        self.assertEqual(converter.trim_range_excesses, [])
+        self.assertLess(converter.pcurve_max_deviation, 1e-12)
+        # A boundary that is itself past the range stops the face as before.
+        source = polygon_face(self.triangle, bounds=(.1, .9, .1, .8 - 1e-6))
+        with self.shifted_projector(v=5e-7), self.assertRaises(a.CadQueryConversionError) as caught:
+            a.CadQueryConverter(source)._face(source.entities[0], _Placement(None, 1.))
+        self.assertEqual(caught.exception.code, "geometry.spline_trim_outside_domain")
+
+    def test_sampled_parameters_are_tried_again_under_the_bound_of_a_tolerant_edge(self):
+        def face(lift, bound, shift):
+            # The apex is lifted off the support; the two edges to it leave
+            # the support by up to that height.
+            source = polygon_face(self.triangle, heights=(0., 0., lift))
+            converter = a.CadQueryConverter(source)
+
+            def saved_bound(coedge, saved, placement):
+                if bound is None:
+                    return converter.tolerance, None
+                return bound, {"edge": coedge.edge.index, "coedge": coedge.index, "limit_mm": bound}
+
+            with self.shifted_projector(u=shift), \
+                    patch.object(converter, "_saved_pcurve_tolerance", saved_bound):
+                return converter, converter._face(source.entities[0], _Placement(None, 1.))
+
+        # The projector's curve is 2e-5 mm off, outside the bound of 1e-5 of
+        # the tolerant edge. The boundary is 3e-6 off the support: outside the
+        # resolution of 1e-6 the sampled parameters are first held to, inside
+        # the bound of the edge.
+        converter, shape = face(3e-6, 1e-5, 1e-5)
+        self.assertTrue(shape.isValid())
+        self.assertEqual(len(shape.Edges()), 3)
+        self.assertAlmostEqual(shape.Area(), 1.08, places=6)
+        self.assertAlmostEqual(converter.pcurve_max_deviation, 3e-6, places=9)
+        self.assertEqual([record["limit_mm"] for record in converter.source_edge_tolerances], [1e-5, 1e-5])
+        self.assertTrue(all(record["max_deviation_mm"] <= 1e-5 for record in converter.source_edge_tolerances))
+        for name, lift, bound, code in [
+                ("no bound of a tolerant edge", 3e-6, None, "geometry.pcurve_mismatch"),
+                ("boundary outside the bound", 2e-5, 1e-5, "geometry.pcurve_projection")]:
+            with self.subTest(name), self.assertRaises(a.CadQueryConversionError) as caught:
+                face(lift, bound, 1e-5)
+            self.assertEqual(caught.exception.code, code)
 
 
 class SavedPcurveTests(unittest.TestCase):

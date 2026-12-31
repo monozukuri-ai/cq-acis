@@ -241,6 +241,31 @@ def _load_occt_shapes():
     return _occt_shapes
 
 
+def _reach_of_samples(values, bounds):
+    """``bounds`` widened to the surface parameters ``values`` of the samples themselves.
+
+    An interpolation is held to this box: it may not overshoot the saved range
+    of the support, except as far as the sampled boundary itself reaches.
+    """
+    return tuple(
+        pick(bounds[2 * d + side], pick(value[d] for value in values))
+        for d in (0, 1) for side, pick in ((0, min), (1, max)))
+
+
+def _knot_domain(surface):
+    """U and V bounds of the support of ``surface`` itself, not of a saved range of it."""
+    from OCP.Geom import Geom_RectangularTrimmedSurface
+    support = surface.BasisSurface() if isinstance(surface, Geom_RectangularTrimmedSurface) else surface
+    return support.Bounds()
+
+
+def _held_to_range(uv, bounds, periods):
+    """``uv`` with each parameter of a direction that is not periodic held to ``bounds``."""
+    return tuple(
+        value if period is not None else min(max(value, bounds[2 * d]), bounds[2 * d + 1])
+        for d, (value, period) in enumerate(zip(uv, periods)))
+
+
 BACKENDS = ("auto", "cadquery", "occt")
 # Boundaries of a face on a stored fit are accepted within this multiple of
 # the fit tolerance saved with it (plus the model tolerance).
@@ -1427,6 +1452,7 @@ class CadQueryConverter:
         location = TopLoc_Location()
         parameter_tolerance = self.tolerance / max(geometry.radius, 1.0)
         latitude_limit = getattr(geometry, "latitude_limit", None)
+        uv_bounds = getattr(geometry, "uv_bounds", None)
         for i, edge in enumerate(edges):
             adaptor = BRepAdaptor_Curve(edge.wrapped)
             first, last = adaptor.FirstParameter(), adaptor.LastParameter()
@@ -1526,8 +1552,18 @@ class CadQueryConverter:
                     # latitudes around zero.
                     shift[1] = -round((uv_start[1] + uv_end[1]) / (4 * math.pi)) * 2 * math.pi
                 pcurve.Translate(gp_Vec2d(*shift))
-                if getattr(geometry, "uv_bounds", None) is not None:
-                    self._check_trim_range(pcurve, first, last, geometry, loop_index)
+                outside = self._trim_range_error(pcurve, first, last, geometry, loop_index)
+                if outside is not None and not projected:
+                    raise outside
+                # A projected trim that leaves the saved range is not the
+                # boundary leaving it: the projector approximates, and where
+                # the boundary runs along an edge of the range, or ends where
+                # the support runs out to a point, its curve can cross the
+                # edge. Parameters sampled along the boundary replace it
+                # below, under the same range and deviation checks; they are
+                # made for the range (held_to) only in this case, so a
+                # boundary that passed before gets the curve it got before.
+                held_to = uv_bounds if outside is not None else None
                 # OCCT's projector can return an approximation and its output
                 # tolerance is not exposed by the Python binding. Independently
                 # bound same-parameter deviation before attaching that curve.
@@ -1547,7 +1583,8 @@ class CadQueryConverter:
                         # (a seam crossing, a slightly off-surface curve). Sample
                         # the nearest surface points instead; the result is held
                         # to the same deviation check below.
-                        sampled = self._sampled_pcurve(curve, surface, first, last, periods, limit)
+                        sampled = self._sampled_pcurve(
+                            curve, surface, first, last, periods, limit, bounds=held_to)
                         if sampled is not None:
                             pcurve = sampled
                             start, end = pcurve.Value(first), pcurve.Value(last)
@@ -1564,56 +1601,68 @@ class CadQueryConverter:
                             pcurve.Translate(gp_Vec2d(*shift))
                             check.Perform(Adaptor3d_CurveOnSurface(
                                 Geom2dAdaptor_Curve(pcurve, first, last), GeomAdaptor_Surface(surface)))
-                if projected and check.IsDone() and math.isfinite(check.MaxDistance()) and check.MaxDistance() > limit:
-                    # The projector approximates: its curve can be further from
-                    # a boundary than the boundary is from the surface. The
-                    # parameters of points sampled along the boundary replace
-                    # it when they hold the same limit; the limit is unchanged.
-                    for samples in (-16, -64, 385) if allowance else (-16, -64, 97, 385):
-                        # Span by span for a spline boundary, then evenly spaced.
-                        sampled = (self._sampled_pcurve(curve, surface, first, last, periods, limit, samples)
-                                   if samples > 0 else
-                                   self._span_sampled_pcurve(curve, surface, first, last, periods, limit, -samples))
-                        if sampled is None:
-                            continue
-                        start, end = sampled.Value(first), sampled.Value(last)
-                        ends = [[start.X(), start.Y()], [end.X(), end.Y()]]
-                        if edge.wrapped.Orientation() == TopAbs_REVERSED:
-                            ends.reverse()
-                        moved = [0., 0.]
-                        if previous_end is not None:
-                            for d, period in enumerate(periods):
-                                if period is not None:
-                                    moved[d] = round((previous_end[d] - ends[0][d]) / period) * period
-                        if latitude_limit is not None:
-                            moved[1] = -round((ends[0][1] + ends[1][1]) / (4 * math.pi)) * 2 * math.pi
-                        sampled.Translate(gp_Vec2d(*moved))
-                        resampled = GeomLib_CheckCurveOnSurface(GeomAdaptor_Curve(curve, first, last))
-                        resampled.Perform(Adaptor3d_CurveOnSurface(
-                            Geom2dAdaptor_Curve(sampled, first, last), GeomAdaptor_Surface(surface)))
-                        if not (resampled.IsDone() and math.isfinite(resampled.MaxDistance())
-                                and resampled.MaxDistance() <= limit):
-                            continue
-                        if getattr(geometry, "uv_bounds", None) is not None:
-                            try:
-                                self._check_trim_range(sampled, first, last, geometry, loop_index)
-                            except CadQueryConversionError:
+                            if outside is not None:
+                                outside = self._trim_range_error(pcurve, first, last, geometry, loop_index)
+                for again in (False, True):
+                    if projected and (outside is not None or (
+                            check.IsDone() and math.isfinite(check.MaxDistance()) and check.MaxDistance() > limit)):
+                        # The projector approximates: its curve can be further from
+                        # a boundary than the boundary is from the surface. The
+                        # parameters of points sampled along the boundary replace
+                        # it when they hold the same limit; the limit is unchanged.
+                        # They are tried again under the source's own bound of a
+                        # tolerant edge, when that is the wider one.
+                        for samples in (-16, -64, 385) if allowance else (-16, -64, 97, 385):
+                            # Span by span for a spline boundary, then evenly spaced.
+                            sampled = (self._sampled_pcurve(
+                                           curve, surface, first, last, periods, limit, samples, bounds=held_to)
+                                       if samples > 0 else
+                                       self._span_sampled_pcurve(
+                                           curve, surface, first, last, periods, limit, -samples, bounds=held_to))
+                            if sampled is None:
+                                continue
+                            start, end = sampled.Value(first), sampled.Value(last)
+                            ends = [[start.X(), start.Y()], [end.X(), end.Y()]]
+                            if edge.wrapped.Orientation() == TopAbs_REVERSED:
+                                ends.reverse()
+                            moved = [0., 0.]
+                            if previous_end is not None:
+                                for d, period in enumerate(periods):
+                                    if period is not None:
+                                        moved[d] = round((previous_end[d] - ends[0][d]) / period) * period
+                            if latitude_limit is not None:
+                                moved[1] = -round((ends[0][1] + ends[1][1]) / (4 * math.pi)) * 2 * math.pi
+                            sampled.Translate(gp_Vec2d(*moved))
+                            resampled = GeomLib_CheckCurveOnSurface(GeomAdaptor_Curve(curve, first, last))
+                            resampled.Perform(Adaptor3d_CurveOnSurface(
+                                Geom2dAdaptor_Curve(sampled, first, last), GeomAdaptor_Surface(surface)))
+                            if not (resampled.IsDone() and math.isfinite(resampled.MaxDistance())
+                                    and resampled.MaxDistance() <= limit):
+                                continue
+                            if self._trim_range_error(sampled, first, last, geometry, loop_index) is not None:
                                 break
-                        pcurve, check, shift = sampled, resampled, moved
-                        uv_start, uv_end = ends
+                            pcurve, check, shift, outside = sampled, resampled, moved, None
+                            uv_start, uv_end = ends
+                            break
+                    if again:
                         break
-                # An inline use can need its checked TEDGE bound at a source
-                # endpoint even when its reparameterized pcurve is exact.
-                if check.IsDone() and math.isfinite(check.MaxDistance()) and (inline is not None or check.MaxDistance() > limit):
-                    from types import SimpleNamespace
-                    source = SimpleNamespace(raw=inline.curve.raw) if inline else saved
-                    saved_limit, source_limit = self._saved_pcurve_tolerance(coedge, source, placement)
-                    if source_limit is not None:
-                        limit = saved_limit
-                    if inline and source_limit is not None:
-                        source_limit.update(pcurve=None, inline_coedge=coedge.index,
-                            value_start=inline.value_start, value_end=inline.value_end,
-                            profile='ASM 22700 / 22601; checked inline support and shared TEDGE')
+                    held = limit
+                    # An inline use can need its checked TEDGE bound at a source
+                    # endpoint even when its reparameterized pcurve is exact.
+                    if check.IsDone() and math.isfinite(check.MaxDistance()) and (inline is not None or check.MaxDistance() > limit):
+                        from types import SimpleNamespace
+                        source = SimpleNamespace(raw=inline.curve.raw) if inline else saved
+                        saved_limit, source_limit = self._saved_pcurve_tolerance(coedge, source, placement)
+                        if source_limit is not None:
+                            limit = saved_limit
+                        if inline and source_limit is not None:
+                            source_limit.update(pcurve=None, inline_coedge=coedge.index,
+                                value_start=inline.value_start, value_end=inline.value_end,
+                                profile='ASM 22700 / 22601; checked inline support and shared TEDGE')
+                    if not limit > held:
+                        break
+                if outside is not None:
+                    raise outside
                 if (saved is not None and (source_limit is not None or associated is not None) and check.IsDone()
                         and math.isfinite(check.MaxDistance()) and check.MaxDistance() > limit):
                     from ._supported_curves import reparameterize_saved_pcurve
@@ -1880,11 +1929,22 @@ class CadQueryConverter:
         return None, None
 
     @staticmethod
-    def _sampled_pcurve(curve, surface, first, last, periods, limit, samples=97):
+    def _sampled_pcurve(curve, surface, first, last, periods, limit, samples=97, bounds=None):
         """Interpolate the surface parameters of points sampled along ``curve``.
 
         The 2D curve keeps the 3D parameter, so it is same-parameter by
         construction at the samples; the caller checks the deviation between.
+        Where the support runs out to a point, one parameter of a sample at
+        that point is free: it is taken from the neighbouring sample, so the
+        interpolation does not swing towards an arbitrary value there.
+        With ``bounds``, the saved UV range of the support, the curve is made
+        for the check of that range. A sample is then the nearest point of the
+        support itself: its parameters are held to the knot domain, which the
+        projection can leave by its own precision for a boundary on an edge of
+        the support. Control points of the interpolation that overshoot the
+        range, further than the samples themselves reach, are moved back. The
+        caller's deviation check covers the curve; a boundary that is itself
+        past the range keeps its excess, for the check of the range.
         """
         from OCP.Geom2dAPI import Geom2dAPI_Interpolate
         from OCP.ShapeAnalysis import ShapeAnalysis_Surface
@@ -1896,12 +1956,17 @@ class CadQueryConverter:
         parameters = TColStd_HArray1OfReal(1, samples)
         previous = None
         try:
+            domain = _knot_domain(surface) if bounds is not None else None
             for i in range(samples):
                 t = first + (last - first) * i / (samples - 1)
                 point = curve.Value(t)
                 uv = (analysis.ValueOfUV(point, limit) if previous is None
                       else analysis.NextValueOfUV(previous, point, limit))
+                if previous is not None:
+                    analysis.ProjectDegenerated(point, limit, previous, uv)
                 value = [uv.X(), uv.Y()]
+                if domain is not None:
+                    value = list(_held_to_range(value, domain, periods))
                 if previous is not None:
                     for d, period in enumerate(periods):
                         if period is not None:
@@ -1909,14 +1974,30 @@ class CadQueryConverter:
                 previous = gp_Pnt2d(*value)
                 points.SetValue(i + 1, previous)
                 parameters.SetValue(i + 1, t)
+            if samples > 1:
+                # A first sample on a collapsed edge takes its free parameter from the second.
+                head = gp_Pnt2d(points.Value(1).X(), points.Value(1).Y())
+                if analysis.ProjectDegenerated(curve.Value(first), limit, points.Value(2), head):
+                    points.SetValue(1, head)
             interpolation = Geom2dAPI_Interpolate(points, parameters, False, 1e-12)
             interpolation.Perform()
-            return interpolation.Curve() if interpolation.IsDone() else None
+            if not interpolation.IsDone():
+                return None
+            pcurve = interpolation.Curve()
+            if bounds is not None:
+                reach = _reach_of_samples(
+                    [(points.Value(i).X(), points.Value(i).Y()) for i in range(1, samples + 1)], bounds)
+                for index in range(1, pcurve.NbPoles() + 1):
+                    pole = pcurve.Pole(index)
+                    held = _held_to_range((pole.X(), pole.Y()), reach, periods)
+                    if held != (pole.X(), pole.Y()):
+                        pcurve.SetPole(index, gp_Pnt2d(*held))
+            return pcurve
         except Exception:
             return None
 
     @staticmethod
-    def _span_sampled_pcurve(curve, surface, first, last, periods, limit, per_span=8, most=8000):
+    def _span_sampled_pcurve(curve, surface, first, last, periods, limit, per_span=8, most=8000, bounds=None):
         """Surface parameters of a spline boundary, as a cubic through values and derivatives.
 
         A stored fit of an intersection is a spline of low continuity at its
@@ -1925,8 +2006,14 @@ class CadQueryConverter:
         cut into ``per_span`` intervals, and on each the cubic is fixed by the
         surface parameters of its two ends and their derivatives, which follow
         from the derivative of the 3D curve and the partials of the surface.
+        A boundary that ends where the support runs out to a point is left to
+        the evenly spaced samples.
         The pieces meet with one tangent where the 3D curve has one. The 2D
         curve keeps the 3D parameter; the caller checks the deviation.
+        With ``bounds``, the saved UV range of the support, the parameters of
+        a sample are held to the knot domain, and control points that
+        overshoot the range, further than the samples themselves reach, are
+        moved back.
         ``None`` for another kind of curve or a failure.
         """
         from OCP.Geom import Geom_BSplineCurve, Geom_TrimmedCurve
@@ -1952,6 +2039,13 @@ class CadQueryConverter:
             if not spans or len(spans) * per_span > most:
                 return None
             analysis = ShapeAnalysis_Surface(surface)
+            for end in (first, last):
+                if analysis.IsDegenerated(curve.Value(end), limit):
+                    # Where the support runs out to a point, one parameter is
+                    # free and its derivative is not defined; the evenly
+                    # spaced samples take that parameter from their neighbour.
+                    return None
+            domain = _knot_domain(surface) if bounds is not None else None
             point, tangent = gp_Pnt(), gp_Vec()
             on_surface, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
 
@@ -1980,6 +2074,8 @@ class CadQueryConverter:
                         if not analysis.Gap() <= limit:
                             return None
                         found = [uv.X(), uv.Y()]
+                        if domain is not None:
+                            found = list(_held_to_range(found, domain, periods))
                         if previous is not None:
                             for d, period in enumerate(periods):
                                 if period is not None:
@@ -2007,6 +2103,9 @@ class CadQueryConverter:
             multiplicities[-1] = 4  # The last sample has one tangent, so no pole was added for it.
             if len(poles) != sum(multiplicities) - 4:
                 return None
+            if bounds is not None:
+                reach = _reach_of_samples([sample[1] for sample in samples], bounds)
+                poles = [_held_to_range(pole, reach, periods) for pole in poles]
             pole_array = TColgp_Array1OfPnt2d(1, len(poles))
             for index, pole in enumerate(poles, 1):
                 pole_array.SetValue(index, gp_Pnt2d(*pole))
@@ -2051,6 +2150,16 @@ class CadQueryConverter:
                     f"loop ${loop_index}: complete trim is not inside saved spline UV bounds",
                     code="geometry.spline_trim_outside_domain")
 
+    def _trim_range_error(self, pcurve, first, last, geometry, loop_index):
+        """The error of ``_check_trim_range``, or ``None`` for a trim it accepts."""
+        if getattr(geometry, "uv_bounds", None) is None:
+            return None
+        try:
+            self._check_trim_range(pcurve, first, last, geometry, loop_index)
+        except CadQueryConversionError as error:
+            return error
+        return None
+
     def _check_trim_range(self, pcurve, first, last, geometry, loop_index):
         """Hold a complete trim to the saved UV range of its spline support.
 
@@ -2059,7 +2168,9 @@ class CadQueryConverter:
         support goes on past that edge, inside its knot domain. Such a trim is
         kept as it is, neither clipped nor moved, when the strip of the
         support it enters is no wider than the model resolution: the modeller
-        does not tell the two sides of that strip apart. The excess is
+        does not tell the two sides of that strip apart. The strip is measured
+        span by span of the trim, where each span runs, so a support that
+        narrows towards a point counts as narrow there. The excess is
         recorded. A trim that leaves the knot domain, or enters a wider strip,
         stops the face as before.
         """
@@ -2077,53 +2188,69 @@ class CadQueryConverter:
                       "held to the model resolution"})
 
     @staticmethod
-    def _trim_range_excess(pcurve, first, last, geometry, samples=16):
+    def _trim_range_excess(pcurve, first, last, geometry, samples=16, most=4096):
         """How far a complete trim leaves the saved range: in UV and across the support.
 
-        The UV excess is that of the conservative box of the strict check,
-        spline control points included, so it covers the whole trim. The width
-        is the largest distance between the support on the range edge and on
-        the far side of the excess, taken along the extent of the trim.
-        ``None`` when the trim cannot be bounded or leaves the knot domain.
+        The trim is taken span by span of its UV spline, and as one piece for
+        another kind of curve. The UV excess of a span is that of its
+        conservative box, spline control points included, so the spans
+        together cover the whole trim. The width of a span is the largest
+        distance between the support on the range edge and on the far side of
+        the excess, taken along the extent of that span, the two directions
+        added. The largest excess of each direction and the widest span are
+        returned. ``None`` when the trim cannot be bounded or leaves the knot
+        domain.
         """
         from OCP.Bnd import Bnd_Box2d
         from OCP.BndLib import BndLib_Add2dCurve
         from OCP.Geom import Geom_RectangularTrimmedSurface
+        from OCP.Geom2d import Geom2d_BSplineCurve
         from OCP.gp import gp_Pnt
         bounds = geometry.uv_bounds
         surface = geometry.surface
         support = surface.BasisSurface() if isinstance(surface, Geom_RectangularTrimmedSurface) else surface
         try:
-            box = Bnd_Box2d()
-            BndLib_Add2dCurve.Add_s(pcurve, first, last, 0., box)
-            box.SetGap(0.)
-            xmin, ymin, xmax, ymax = box.Get()
+            breaks = [first, last]
+            if isinstance(pcurve, Geom2d_BSplineCurve) and not pcurve.IsPeriodic():
+                slack = 1e-12 * max(1., abs(first), abs(last))
+                inner = [knot for knot in (pcurve.Knot(index) for index in range(1, pcurve.NbKnots() + 1))
+                         if first + slack < knot < last - slack]
+                if len(inner) < most:
+                    breaks = [first, *inner, last]
             knots = support.Bounds()
-            extent = ((xmin, xmax), (ymin, ymax))
-            if not all(math.isfinite(value) for pair in extent for value in pair):
-                return None
             excess, width = [0., 0.], 0.
             near, far = gp_Pnt(), gp_Pnt()
-            for d in (0, 1):
-                lower, upper = bounds[2 * d], bounds[2 * d + 1]
-                low, high = extent[d]
-                roundoff = max(1e-10, 64 * math.ulp(max(1., abs(knots[2 * d]), abs(knots[2 * d + 1]))))
-                if low < knots[2 * d] - roundoff or high > knots[2 * d + 1] + roundoff:
-                    return None  # The support has nothing past its knots.
-                # The trim along the edge, inside the saved range of the other direction.
-                along = [min(max(value, bounds[2 * (1 - d)]), bounds[2 * (1 - d) + 1]) for value in extent[1 - d]]
-                for edge, beyond in ((lower, low), (upper, high)):
-                    beyond = min(max(beyond, knots[2 * d]), knots[2 * d + 1])
-                    if (edge - beyond if edge is lower else beyond - edge) <= 0.:
-                        continue
-                    excess[d] = max(excess[d], abs(beyond - edge))
-                    strip = 0.
-                    for i in range(samples + 1):
-                        other = along[0] + (along[1] - along[0]) * i / samples
-                        support.D0(*((edge, other) if d == 0 else (other, edge)), near)
-                        support.D0(*((beyond, other) if d == 0 else (other, beyond)), far)
-                        strip = max(strip, near.Distance(far))
-                    width += strip
+            for start, stop in zip(breaks, breaks[1:]):
+                box = Bnd_Box2d()
+                BndLib_Add2dCurve.Add_s(pcurve, start, stop, 0., box)
+                box.SetGap(0.)
+                xmin, ymin, xmax, ymax = box.Get()
+                extent = ((xmin, xmax), (ymin, ymax))
+                if not all(math.isfinite(value) for pair in extent for value in pair):
+                    return None
+                span = 0.
+                for d in (0, 1):
+                    lower, upper = bounds[2 * d], bounds[2 * d + 1]
+                    low, high = extent[d]
+                    roundoff = max(1e-10, 64 * math.ulp(max(1., abs(knots[2 * d]), abs(knots[2 * d + 1]))))
+                    if low < knots[2 * d] - roundoff or high > knots[2 * d + 1] + roundoff:
+                        return None  # The support has nothing past its knots.
+                    # The span along the edge, inside the saved range of the other direction.
+                    along = [min(max(value, bounds[2 * (1 - d)]), bounds[2 * (1 - d) + 1])
+                             for value in extent[1 - d]]
+                    for edge, beyond in ((lower, low), (upper, high)):
+                        beyond = min(max(beyond, knots[2 * d]), knots[2 * d + 1])
+                        if (edge - beyond if edge is lower else beyond - edge) <= 0.:
+                            continue
+                        excess[d] = max(excess[d], abs(beyond - edge))
+                        strip = 0.
+                        for i in range(samples + 1):
+                            other = along[0] + (along[1] - along[0]) * i / samples
+                            support.D0(*((edge, other) if d == 0 else (other, edge)), near)
+                            support.D0(*((beyond, other) if d == 0 else (other, beyond)), far)
+                            strip = max(strip, near.Distance(far))
+                        span += strip
+                width = max(width, span)
             if not math.isfinite(width):
                 return None
         except Exception:  # OCP raises unrelated Standard_* classes.

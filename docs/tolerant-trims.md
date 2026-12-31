@@ -28,6 +28,11 @@ remain unchanged. See the [model API](model-api.md).
   side of the excess is no wider than the original model's `resabs`;
   `trim_range_excesses` records it (see
   [geometry support](geometry-support.md#trims-at-the-edge-of-a-saved-range-0412)).
+  Since 0.4.13 a trim from the projector that leaves the range is not the last
+  word: surface parameters sampled along the boundary replace it when they pass
+  the same range and deviation checks (see
+  [geometry support](geometry-support.md#sampled-trims-where-the-projectors-curve-fails-0413)).
+  A saved trim past the range still rejects the face.
 - An open, non-rational, degree-1 or degree-3 `exp_par_cur` can supply its saved
   UV spline when it references the same explicit spline definition as the face.
   Curve sense `C(-t)` and the supporting surface's normal sense are retained

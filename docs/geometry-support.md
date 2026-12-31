@@ -248,6 +248,55 @@ excess and the width. A trim that leaves the knot domain or enters a wider
 strip is turned down as before, and the bound of a tolerant edge does not
 widen the range.
 
+## Sampled trims where the projector's curve fails (0.4.13)
+
+A boundary without a saved UV curve gets one from OCCT's projector, and where
+that curve is too far from the boundary, from the surface parameters of points
+sampled along the boundary. Either one is held to the same two checks: the
+complete trim inside the saved range of the support, and the UV curve within
+the source bound of the 3D boundary. In these cases a body was stopped although
+the boundary itself meets both:
+
+- **The projector's curve leaves the saved range.** The projector approximates,
+  and its curve can cross an edge of the range that the boundary runs along or
+  ends on. Earlier releases turned the face down at once, with
+  `geometry.spline_trim_outside_domain`. A projected trim past the range is now
+  handled like one that is too far from the boundary: the sampled parameters
+  replace it when they pass both checks. A saved or inline UV curve past the
+  range, and a boundary that is itself past it, are turned down as before.
+
+  The parameters sampled in this case are made for the range. A sample is the
+  nearest point of the support itself: its parameters are held to the knot
+  domain, which the projection can leave by its own precision when the boundary
+  lies on an edge of the support. Control points of the interpolation that
+  overshoot the saved range, in a direction that is not periodic and further
+  than the samples themselves reach, are moved back. The deviation check that
+  follows covers the curve as it is attached.
+- **The support runs out to a point.** On a collapsed edge of the support every
+  value of one parameter gives the same point, so that parameter of a sample
+  there is free and the projection returns an arbitrary one; the interpolation
+  then swings towards it. The free parameter is now taken from the neighbouring
+  sample, and the UV gap to the next boundary at that point is closed by a
+  degenerated edge, as for a saved trim. The span by span cubic, which needs
+  the derivative of that parameter, leaves such a boundary to the evenly spaced
+  samples.
+- **The bound of a tolerant edge is the wider one.** The sampled parameters
+  were tried under the model resolution, or under the fit tolerance of a stored
+  fit, and the saved bound of the edge was applied afterwards, to the
+  projector's curve alone. They are now tried again under that bound when it is
+  the wider one and the curve still fails it.
+
+The strip that a trim enters past the saved range
+([0.4.12](#trims-at-the-edge-of-a-saved-range-0412)) is now measured span by
+span of the UV spline: along the extent of each span, the two directions added,
+and the widest span counts. A support that narrows towards a point is narrow
+where the trim runs there. A trim on one span is measured as before.
+
+No bound is widened, and the 3D curves and the supports are unchanged. A
+boundary whose projected curve passed before keeps that curve. A sampled trim
+that passed before is rebuilt only where it ends on a collapsed edge; the area
+of its face can then differ by the size of the swing that is gone.
+
 ## Explicit NURBS profiles
 
 - **SAT 700:** direct `exactsur` surfaces with `nubs` or `nurbs`, open clamped
