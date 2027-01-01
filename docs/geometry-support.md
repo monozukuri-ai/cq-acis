@@ -297,6 +297,33 @@ boundary whose projected curve passed before keeps that curve. A sampled trim
 that passed before is rebuilt only where it ends on a collapsed edge; the area
 of its face can then differ by the size of the swing that is gone.
 
+## Blocks that touch along an edge (0.4.14)
+
+ACIS keeps two blocks that touch along an edge in one shell: the edge has four
+coedges, two of each block. The faces of a shell were sewn together, and at
+such an edge OCCT's sewing joins two of the four faces. Which two depended on
+the addresses of the shapes, so the same body could give a different set of
+solids from one run to the next. On one public model with four such blocks the
+number of solids changed between one and three, and the sum of their volumes
+between the correct value, half of it and zero; with address randomisation off
+the result was the same in every run. Two boxes that share an edge gave one
+solid that holds both.
+
+The faces of a shell are now grouped first. Two faces are in one group when an
+edge with two coedges joins them. When some edge of the shell has more than two
+coedges and each such edge has exactly two coedges in every group that uses it,
+each group is sewn on its own. It has to pass the incidence, closure and
+orientation checks of a whole shell and enclose a positive volume, and the lump
+becomes one solid per group. `split_shells` records the source shell, its
+number of faces and the number of faces of each group.
+
+A shell without such an edge is sewn as before. So is a shell whose groups
+cannot be told apart this way or do not all close: a partner that is not a
+coedge of the same shell, a partner ring that does not close on one edge, a
+group with one coedge or more than two at an edge (three faces at an edge, as
+at a wall between two cells), a group that stays open, or one that encloses no
+volume. The result is then the earlier one, including its failure.
+
 ## Explicit NURBS profiles
 
 - **SAT 700:** direct `exactsur` surfaces with `nubs` or `nurbs`, open clamped

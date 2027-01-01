@@ -354,6 +354,8 @@ class CadQueryConverter:
         # Source face index and the face that sewing made of it.
         self._sewn_faces: list[tuple[int, object]] = []
         self.resewn_shells: list[dict] = []
+        # Source shells that were sewn as closed groups of faces touching along edges.
+        self.split_shells: list[dict] = []
         self.inline_pcurves: list[dict] = []
         self.inline_reparameterizations: list[dict] = []
         self.saved_pcurve_reparameterizations: list[dict] = []
@@ -3523,9 +3525,137 @@ class CadQueryConverter:
                     f"face ${face.index} belongs to shell ${face.shell.index}, "
                     f"not ${shell.index}"
                 )
-        sewn_before = len(self._sewn_faces)
         try:
             built = [(face.index, self._face(face, placement)) for face in faces]
+        except CadQueryConversionError:
+            raise
+        except Exception as error:
+            raise CadQueryConversionError(
+                f"shell ${shell.index}: CadQuery could not sew the faces"
+            ) from error
+        groups = self._edge_contact_groups(faces)
+        if groups is not None:
+            # Two blocks that touch along an edge are saved in one shell, and
+            # the edge then has four coedges. Sewing all the faces together
+            # leaves it to OCCT which two of the four faces it joins there.
+            # The choice depended on the addresses of the shapes: one model
+            # gave a different set of solids from run to run, and the same
+            # set once address randomisation was off. Each closed group is
+            # sewn on its own instead.
+            split = self._split_components(shell, faces, groups, built)
+            if split is not None:
+                return split
+        return self._sewn_components(shell, faces, built)
+
+    def _split_components(self, shell, faces, groups, built):
+        """The closed shells of the groups of one source shell; ``None`` unless every group is one.
+
+        Each group has to sew into closed shells that pass the checks of a
+        whole shell and enclose a positive volume. Otherwise nothing is kept
+        and the caller sews the faces together, as before 0.4.14.
+        """
+        from OCP.BRepGProp import BRepGProp
+        from OCP.GProp import GProp_GProps
+        marks = (len(self._sewn_faces), len(self.shell_closure_checks), len(self.resewn_shells))
+        by_face = dict(built)
+        components = []
+        try:
+            for group in groups:
+                found = self._sewn_components(
+                    shell, group, [(face.index, by_face[face.index]) for face in group],
+                    first_component=len(components))
+                for component in found:
+                    properties = GProp_GProps()
+                    BRepGProp.VolumeProperties_s(component.wrapped, properties)
+                    if not properties.Mass() > 0:
+                        raise CadQueryConversionError(
+                            f"shell ${shell.index}: a group of faces encloses no volume")
+                components.extend(found)
+        except Exception:
+            # Whatever stops a group, the faces are sewn together as before.
+            del self._sewn_faces[marks[0]:]
+            del self.shell_closure_checks[marks[1]:]
+            del self.resewn_shells[marks[2]:]
+            return None
+        self.split_shells.append({
+            "shell": shell.index, "faces": len(faces), "groups": [len(group) for group in groups]})
+        return tuple(components)
+
+    def _edge_contact_groups(self, faces):
+        """Groups of faces of one shell that touch only along edges; ``None`` without any.
+
+        Two faces are in one group when an edge with two coedges joins them.
+        The groups are returned when some edge of the shell has more than two
+        coedges and each of those edges has exactly two coedges in every group
+        that uses it. Whether a group closes is left to sewing. ``None`` is
+        returned for a shell without such an edge and for anything else: a
+        coedge whose partner is not a coedge of these faces, a partner ring
+        that does not close on one edge, or a group with one coedge or more
+        than two at an edge.
+        """
+        try:
+            face_of: dict[int, int] = {}
+            coedges: dict[int, CoedgeEntity] = {}
+            for face in faces:
+                loops = self._linked_entities(
+                    face.loop, LoopEntity, "next_loop", context=f"face ${face.index} loops")
+                for loop in loops:
+                    for coedge in self._coedges(loop):
+                        face_of[coedge.index] = face.index
+                        coedges[coedge.index] = coedge
+        except CadQueryConversionError:
+            return None
+        rings: list[tuple[int, ...]] = []
+        placed: set[int] = set()
+        for start in coedges.values():
+            if start.index in placed:
+                continue
+            members = [start.index]
+            current = start
+            while not current.partner_coedge.is_null:
+                partner = coedges.get(current.partner_coedge.index)
+                if partner is None or partner.edge.index != start.edge.index:
+                    return None
+                if partner.index == start.index:
+                    break
+                if partner.index in members or partner.index in placed:
+                    return None
+                members.append(partner.index)
+                current = partner
+            placed.update(members)
+            rings.append(tuple(members))
+        if not any(len(ring) > 2 for ring in rings):
+            return None
+        group_of = {face.index: face.index for face in faces}
+
+        def find(index: int) -> int:
+            while group_of[index] != index:
+                group_of[index] = group_of[group_of[index]]
+                index = group_of[index]
+            return index
+
+        for ring in rings:
+            if len(ring) == 2:
+                group_of[find(face_of[ring[0]])] = find(face_of[ring[1]])
+        for ring in rings:
+            if len(ring) > 2:
+                uses: dict[int, int] = {}
+                for member in ring:
+                    group = find(face_of[member])
+                    uses[group] = uses.get(group, 0) + 1
+                if any(count != 2 for count in uses.values()):
+                    return None
+        # An edge with more than two coedges has two in every group that uses
+        # it, so there are at least two groups here.
+        groups: dict[int, list[FaceEntity]] = {}
+        for face in faces:
+            groups.setdefault(find(face.index), []).append(face)
+        return [tuple(group) for group in groups.values()]
+
+    def _sewn_components(self, shell, faces, built, first_component=0):
+        """The closed shells that sewing makes of ``faces``, which are faces of ``shell``."""
+        sewn_before = len(self._sewn_faces)
+        try:
             result = self._sew(built)
         except CadQueryConversionError:
             raise
@@ -3534,7 +3664,7 @@ class CadQueryConverter:
                 f"shell ${shell.index}: CadQuery could not sew the faces"
             ) from error
         try:
-            return self._closed_components(shell, faces, result)
+            return self._closed_components(shell, faces, result, first_component)
         except CadQueryConversionError as open_shell:
             # Repairing a face with stored fits can split one of its edges,
             # and the split leaves noise at the level of OCCT's default sewing
@@ -3562,7 +3692,7 @@ class CadQueryConverter:
                     sewn = self._sew(built, tolerance=tolerance)
                     if basis == "tolerant_edges" and len(sewn.Faces()) != len(built):
                         continue
-                    components = self._closed_components(shell, faces, sewn)
+                    components = self._closed_components(shell, faces, sewn, first_component)
                 except Exception:
                     continue
                 record = {"shell": shell.index, "faces": len(faces), "tolerance_mm": tolerance}
@@ -3604,8 +3734,12 @@ class CadQueryConverter:
                     return False
         return True
 
-    def _closed_components(self, shell, faces, result):
-        """The closed shells that sewing made of the faces of one source shell."""
+    def _closed_components(self, shell, faces, result, first_component=0):
+        """The closed shells that sewing made of the faces of one source shell.
+
+        ``first_component`` numbers the first of them, for a shell whose
+        groups of faces are sewn one after another.
+        """
         if not result.isValid():
             raise CadQueryConversionError(f"shell ${shell.index}: shell is invalid")
 
@@ -3632,7 +3766,7 @@ class CadQueryConverter:
             raise CadQueryConversionError(
                 f"shell ${shell.index}: sewing produced no shell", code="geometry.sewing_no_shell"
             )
-        for component_index, component in enumerate(components):
+        for component_index, component in enumerate(components, first_component):
             if not component.isValid():
                 raise CadQueryConversionError(
                     f"shell ${shell.index}: component {component_index} is invalid"
